@@ -198,7 +198,7 @@ jobs:
           test -d 'build/Release/Proxy Audio Device Settings.app'
           for bundle in 'build/Release/ProxyAudioDevice.driver' 'build/Release/Proxy Audio Device Settings.app'; do
             exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist")
-            lipo -verify_arch arm64 "$bundle/Contents/MacOS/$exe"
+            lipo "$bundle/Contents/MacOS/$exe" -verify_arch arm64
             codesign --force --sign - "$bundle"
             codesign --verify --strict --verbose=2 "$bundle"
           done
