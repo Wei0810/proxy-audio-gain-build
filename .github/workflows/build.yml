@@ -47,6 +47,8 @@ jobs:
                     '        deviceHideWhenUnavailable,\n        outputGainDb\n    };', 'configuration enum')
               h = r(h, '    const Float32 kVolume_MinDB',
                     '    std::atomic<SInt32> outputGainDb{0};\n    const Float32 kVolume_MinDB', 'gain state')
+              h = r(h, 'const Float32 kVolume_MinDB = -25.0;',
+                    'const Float32 kVolume_MinDB = -50.0;', 'restore original effective attenuation range')
               c = r(c, '#include <algorithm>', '#include <algorithm>\n#include <cmath>', 'math include')
               c = r(c, '    outputDeviceHideWhenUnavailable = retrieveOutputDeviceHideWhenUnavailableFromStorage();',
                     '''    outputDeviceHideWhenUnavailable = retrieveOutputDeviceHideWhenUnavailableFromStorage();
@@ -114,8 +116,21 @@ jobs:
               for channel in ('L', 'R'):
                   curve = f'volumeFactor{channel} = pow(10, (volume{channel} * (kVolume_MaxDB - kVolume_MinDB) + kVolume_MinDB) / 10);'
                   c = r(c, curve, curve.replace('/ 10);', '/ 20.0);'), f'PCM amplitude curve {channel}')
-              # /20 makes the curve dB-correct, so widen the range to -50 dB to keep fine control at low volume.
-              h = r(h, 'const Float32 kVolume_MinDB = -25.0;', 'const Float32 kVolume_MinDB = -50.0;', 'volume range')
+              # Match HAL's dB metadata and conversion to the linear scalar used by PCM.
+              # This preserves the original effective amplitude curve at zero boost.
+              old_report = ('                    //    Note that we square the scalar value before converting to dB so as to\n'
+                            '                    //    provide a better curve for the slider\n'
+                            '                    *((Float32 *)outData) *= *((Float32 *)outData);\n')
+              if c.count(old_report) != 2:
+                  raise ValueError('Expected 2 scalar-to-dB conversion blocks')
+              c = c.replace(old_report, '                    // Linear scalar-to-dB mapping matches PCM attenuation.\n')
+              old_inverse = ('                    //    Note that we square the scalar value before converting to dB so as to\n'
+                             '                    //    provide a better curve for the slider. We undo that here.\n')
+              if c.count(old_inverse) != 2:
+                  raise ValueError('Expected 2 dB-to-scalar conversion blocks')
+              c = c.replace(old_inverse, '                    // Inverse of linear scalar-to-dB mapping.\n')
+              c = r(c, '                    *((Float32 *)outData) = sqrtf(*((Float32 *)outData));\n', '', 'convert dB to scalar')
+              c = r(c, '                    theNewVolume = sqrtf(theNewVolume);\n', '', 'set dB volume')
               ui = r(ui, '#include <vector>', '#include <vector>\n#include <unistd.h>', 'getpid declaration')
               ui = r(ui, '    [self keepTryingToInitializeUntilSuccess];',
                      '''    [self keepTryingToInitializeUntilSuccess];
@@ -123,7 +138,7 @@ jobs:
                   NSView *buffer = self.bufferSizeComboBox;
                   NSView *parent = buffer.window.contentView;
                   if (!parent || [parent viewWithTag:76312]) return;
-                  buffer.window.title = @"Proxy Audio Device Plus — V4.3";
+                  buffer.window.title = @"Proxy Audio Device Plus — V4.6";
                   NSRect field = [buffer convertRect:buffer.bounds toView:parent];
                   CGFloat x = NSMaxX(field) + 8.0;
                   CGFloat width = NSWidth(parent.bounds) - x - 8.0;
@@ -167,7 +182,7 @@ jobs:
               }
               NSAlert *alert = [[NSAlert alloc] init];
               alert.messageText = @"Output Gain / 輸出增益";
-              alert.informativeText = @"0 dB = 不額外放大（已修正音量曲線）。正增益自動啟用 0.8 軟削波。建議先降低系統音量，再從 +2 dB 開始。";
+              alert.informativeText = @"0 dB = 不額外放大。系統基礎音量範圍 −50 至 0 dB。正增益自動啟用 0.8 軟削波。建議先降低系統音量，再從 +2 dB 開始。";
               NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 220, 30) pullsDown:NO];
               for (NSInteger db = 0; db <= 12; db++) {
                   [picker addItemWithTitle:db == 0 ? @"0 dB (No boost)" : [NSString stringWithFormat:@"+%ld dB", (long)db]];
@@ -216,6 +231,178 @@ jobs:
           git -C upstream diff --check
           git -C upstream diff --stat
           git -C upstream diff > gain-source.patch
+      - name: Add BenQ stereo EQ and Original mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > upstream/proxyAudioDevice/PlusEQ.h <<'EQ_HEADER'
+          #pragma once
+          #include <cmath>
+          #include <cstddef>
+          #include <algorithm>
+          
+          // Fixed-size, allocation-free stereo EQ. All mutable DSP state is owned by the IO path.
+          struct PlusEQ {
+              struct Biquad {
+                  double b0=1, b1=0, b2=0, a1=0, a2=0, z1=0, z2=0;
+                  void set(double B0,double B1,double B2,double A0,double A1,double A2) {
+                      b0=B0/A0; b1=B1/A0; b2=B2/A0; a1=A1/A0; a2=A2/A0; z1=z2=0;
+                  }
+                  void highpass(double fs,double f,double q) {
+                      const double w=6.283185307179586*f/fs, c=std::cos(w), alpha=std::sin(w)/(2*q);
+                      set((1+c)/2,-(1+c),(1+c)/2,1+alpha,-2*c,1-alpha);
+                  }
+                  void peak(double fs,double f,double q,double db) {
+                      const double w=6.283185307179586*f/fs, c=std::cos(w), alpha=std::sin(w)/(2*q), A=std::pow(10.,db/40.);
+                      set(1+alpha*A,-2*c,1-alpha*A,1+alpha/A,-2*c,1-alpha/A);
+                  }
+                  double run(double x) {
+                      const double y=b0*x+z1;
+                      z1=b1*x-a1*y+z2; z2=b2*x-a2*y;
+                      if (std::abs(z1)<1e-25) z1=0;
+                      if (std::abs(z2)<1e-25) z2=0;
+                      if (!std::isfinite(y) || !std::isfinite(z1) || !std::isfinite(z2)) {z1=z2=0; return 0;}
+                      return y;
+                  }
+              };
+              Biquad bands[2][5];
+              double rate=0, blend=0;
+              void reset() { rate=0; blend=0; }
+              void configure(double fs) {
+                  rate=fs; blend=0;
+                  for(auto &ch:bands) {
+                      ch[0].highpass(fs,65,0.70710678);
+                      ch[1].peak(fs,130,0.9,1.5);
+                      ch[2].peak(fs,350,1.0,-2.0);
+                      ch[3].peak(fs,2500,0.9,1.5);
+                      ch[4].peak(fs,6500,1.0,-1.0);
+                  }
+              }
+              bool process(float *p,std::size_t frames,double fs,bool enabled) {
+                  if (!p || !std::isfinite(fs) || fs<16000 || fs>384000) { reset(); return false; }
+                  if (rate!=fs) { if (!enabled) {reset(); return false;} configure(fs); }
+                  if (!enabled && blend==0) return false;
+                  const double delta=1.0/(0.02*fs), target=enabled?1.0:0.0;
+                  const double preamp=0.7079457843841379; // -3 dB
+                  for(std::size_t i=0;i<frames;++i) {
+                      blend=target>blend?std::min(target,blend+delta):std::max(target,blend-delta);
+                      for(int ch=0;ch<2;++ch) {
+                          const double raw=std::isfinite(p[2*i+ch])?p[2*i+ch]:0;
+                          double wet=raw*preamp;
+                          for(auto &b:bands[ch]) wet=b.run(wet);
+                          p[2*i+ch]=static_cast<float>(raw+(wet-raw)*blend);
+                      }
+                  }
+                  if (!enabled && blend==0) reset();
+                  return true;
+              }
+          };
+          EQ_HEADER
+          cat > eq_patch.py <<'EQ_PATCH'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          header = root/'proxyAudioDevice/ProxyAudioDevice.h'
+          driver = root/'proxyAudioDevice/ProxyAudioDevice.cpp'
+          window = root/'ProxyAudioDeviceSettings/WindowDelegate.mm'
+          h,c,u = [p.read_text() for p in (header,driver,window)]
+          def one(s,a,b):
+              assert s.count(a)==1, f'EQ anchor {a!r}: {s.count(a)}'
+              return s.replace(a,b,1)
+          h=one(h,'#include <atomic>','#include <atomic>\n#include "PlusEQ.h"')
+          h=one(h,'        outputGainDb\n','        outputGainDb,\n        eqPreset\n')
+          h=one(h,'    std::atomic<SInt32> outputGainDb{0};','    std::atomic<SInt32> outputGainDb{0};\n    std::atomic<SInt32> eqPreset{1};\n    PlusEQ plusEQ;')
+          c=one(c,'    calculateVolumeFactors(currentVolumeL, currentVolumeR, currentMute, volumeFactorL, volumeFactorR);', '''    // Apply EQ once to the interleaved stereo source, before volume, boost and soft clipping.
+              bool eqActive = false;
+              if (currentInputDeviceChannelCount == 2) {
+                  eqActive = plusEQ.process(reinterpret_cast<Float32 *>(workBuffer),
+                                             currentOutputDeviceBufferFrameSize, currentInputDeviceSampleRate,
+                                             eqPreset.load(std::memory_order_relaxed) == 1);
+              } else {
+                  plusEQ.reset();
+              }
+              calculateVolumeFactors(currentVolumeL, currentVolumeR, currentMute, volumeFactorL, volumeFactorR);''')
+          c=one(c,'if (boostDb > 0) {','if (boostDb > 0 || eqActive) {')
+          c=one(c,'// Soft-knee waveshaping, only when positive gain is enabled.','// Soft-knee waveshaping when EQ or positive gain is enabled.')
+          c=one(c,'    outputDeviceHideWhenUnavailable = retrieveOutputDeviceHideWhenUnavailableFromStorage();','''    outputDeviceHideWhenUnavailable = retrieveOutputDeviceHideWhenUnavailableFromStorage();
+              {
+                  CFPropertyListRef savedEQ = nullptr;
+                  gPlugIn_Host->CopyFromStorage(gPlugIn_Host, CFSTR("eqPreset"), &savedEQ);
+                  SInt32 mode = 1;
+                  if (savedEQ) {
+                      if (CFGetTypeID(savedEQ) == CFNumberGetTypeID()) {
+                          CFNumberGetValue((CFNumberRef)savedEQ, kCFNumberSInt32Type, &mode);
+                      }
+                      CFRelease(savedEQ);
+                  }
+                  eqPreset.store(mode == 0 ? 0 : 1, std::memory_order_relaxed);
+              }''')
+          c=one(c,'        action = ConfigType::outputGainDb;','''        action = ConfigType::outputGainDb;
+              } else if (CFStringCompare(actionString, CFSTR("eqPreset"), 0) == kCFCompareEqualTo) {
+                  action = ConfigType::eqPreset;''')
+          c=one(c,'        case ConfigType::outputGainDb: {','''        case ConfigType::eqPreset: {
+                      SInt32 mode = CFStringGetIntValue(value) == 0 ? 0 : 1;
+                      eqPreset.store(mode, std::memory_order_relaxed);
+                      CFNumberRef stored = CFNumberCreate(nullptr, kCFNumberSInt32Type, &mode);
+                      if (stored) {
+                          if (gPlugIn_Host) {
+                              gPlugIn_Host->WriteToStorage(gPlugIn_Host, CFSTR("eqPreset"), stored);
+                          }
+                          CFRelease(stored);
+                      }
+                      break;
+                  }
+                  case ConfigType::outputGainDb: {''')
+          c=one(c,'        case ConfigType::outputGainDb:\n','''        case ConfigType::eqPreset:
+                      return CFStringCreateWithFormat(nullptr, nullptr, CFSTR("%d"),
+                                                       (int)eqPreset.load(std::memory_order_relaxed));
+                  case ConfigType::outputGainDb:
+          ''')
+          c=one(c,'    DebugMsg("ProxyAudio: resetInputData");\n    CAMutex::Locker locker(&IOMutex);','    DebugMsg("ProxyAudio: resetInputData");\n    CAMutex::Locker locker(&IOMutex);\n    plusEQ.reset();')
+          u=one(u,'button.title = @"Output Gain…";','button.title = @"Gain / EQ…";')
+          u=one(u,'button.toolTip = @"Adjust output gain from 0 to +12 dB";','button.toolTip = @"Output gain and BenQ EQ preset";')
+          u=one(u,'    NSAlert *alert = [[NSAlert alloc] init];\n    alert.messageText = @"Output Gain / 輸出增益";','''    if (!AudioDevice::setIdentifyValue(box, getpid()) ||
+                  !AudioDevice::setIdentifyValue(box, -((SInt32)ProxyAudioDevice::ConfigType::eqPreset))) {
+                  [self showOutputGainError]; return;
+              }
+              NSString *eqSaved = (__bridge_transfer NSString *)AudioDevice::copyObjectName(box);
+              if (![eqSaved isEqualToString:@"0"] && ![eqSaved isEqualToString:@"1"]) {
+                  [self showOutputGainError]; return;
+              }
+              NSAlert *alert = [[NSAlert alloc] init];
+              alert.messageText = @"Gain / EQ — 音量與音質";''')
+          u=one(u,'    alert.accessoryView = picker;','''    NSView *controls = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 300, 92)];
+              picker.frame = NSMakeRect(0, 52, 300, 28);
+              [controls addSubview:picker];
+              NSPopUpButton *eqPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 12, 300, 28) pullsDown:NO];
+              [eqPicker addItemsWithTitles:@[@"Original / 原音 (EQ Off)", @"BenQ EX2710U / 音樂優化"]];
+              [eqPicker selectItemAtIndex:[eqSaved integerValue]];
+              [controls addSubview:eqPicker];
+              alert.accessoryView = controls;''')
+          u=one(u,'    if (![readback isEqualToString:[NSString stringWithFormat:@"%ld", (long)selected]]) {\n        [self showOutputGainError];\n    }','''    if (![readback isEqualToString:[NSString stringWithFormat:@"%ld", (long)selected]]) {
+                  [self showOutputGainError]; return;
+              }
+              NSInteger eqSelected = eqPicker.indexOfSelectedItem;
+              if (eqSelected < 0 || eqSelected > 1 || !AudioDevice::setIdentifyValue(box, getpid())) {
+                  [self showOutputGainError]; return;
+              }
+              NSString *eqCommand = [NSString stringWithFormat:@"eqPreset=%ld", (long)eqSelected];
+              CFStringRef eqValue = (__bridge CFStringRef)eqCommand;
+              status = AudioObjectSetPropertyData(box, &addr, 0, NULL, sizeof(eqValue), &eqValue);
+              if (status != noErr || !AudioDevice::setIdentifyValue(box, -((SInt32)ProxyAudioDevice::ConfigType::eqPreset))) {
+                  [self showOutputGainError]; return;
+              }
+              NSString *eqReadback = (__bridge_transfer NSString *)AudioDevice::copyObjectName(box);
+              if (![eqReadback isEqualToString:[NSString stringWithFormat:@"%ld", (long)eqSelected]]) {
+                  [self showOutputGainError];
+              }''')
+          u=one(u,'正增益自動啟用 0.8 軟削波。','EQ 預設為 BenQ；使用其他喇叭或耳機時可選 Original。EQ 有 −3 dB 預留空間。EQ 或正增益啟用時使用 0.8 軟削波。')
+          for p,s in zip((header,driver,window),(h,c,u)): p.write_text(s)
+          print('EQ source patch applied')
+          EQ_PATCH
+          python3 eq_patch.py upstream
+          git -C upstream add -N proxyAudioDevice/PlusEQ.h
+          git -C upstream diff --check
       - name: Isolate Plus app and audio driver identities
         shell: bash
         run: |
@@ -335,7 +522,7 @@ jobs:
           xcodebuild -project proxyAudioDevice.xcodeproj -target 'Proxy Audio Device Settings' -configuration Release -sdk macosx ARCHS=arm64 ONLY_ACTIVE_ARCH=NO MACOSX_DEPLOYMENT_TARGET=11.0 SYMROOT="$PWD/build" CONFIGURATION_BUILD_DIR="$PWD/build/Release" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= build | tee ../xcode-build.log
           test -d 'build/Release/ProxyAudioDevice.driver'
           test -d 'build/Release/Proxy Audio Device Settings.app'
-          python3 -c 'from pathlib import Path; p=Path("build/Release/Proxy Audio Device Settings.app/Contents/MacOS/Proxy Audio Device Settings"); assert b"showOutputGain:" in p.read_bytes(), "Gain UI missing from compiled app"'
+          python3 -c 'from pathlib import Path; p=Path("build/Release/Proxy Audio Device Settings.app/Contents/MacOS/Proxy Audio Device Settings"); assert b"showOutputGain:" in p.read_bytes(), "Gain UI missing from compiled app"; assert b"eqPreset=" in p.read_bytes(), "EQ UI missing from compiled app"'
           for bundle in 'build/Release/ProxyAudioDevice.driver' 'build/Release/Proxy Audio Device Settings.app'; do
             exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist")
             lipo "$bundle/Contents/MacOS/$exe" -verify_arch arm64
@@ -357,6 +544,8 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$driver/Contents/Info.plist")" = 'net.local.ProxyAudioDevicePlus.driver'
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = 'net.local.ProxyAudioDevicePlus.settings'
           for bundle in "$app" "$driver"; do
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 4.6.0' "$bundle/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 4.6.0' "$bundle/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 4.6.0' "$bundle/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 4.6.0' "$bundle/Contents/Info.plist"
             codesign --force --sign - "$bundle"
             codesign --verify --strict --verbose=2 "$bundle"
           done
@@ -381,20 +570,24 @@ jobs:
               entry['BundleOverwriteAction'] = 'upgrade'
           p.write_bytes(plistlib.dumps(entries))
           PY_COMPONENTS
-          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-plus --version 4.3.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevicePlus-V4.3.pkg
-          pkgutil --payload-files dmg-content/ProxyAudioDevicePlus-V4.3.pkg | tee payload-files.txt
+          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-plus --version 4.6.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevicePlus-V4.6.pkg
+          pkgutil --payload-files dmg-content/ProxyAudioDevicePlus-V4.6.pkg | tee payload-files.txt
           cat > dmg-content/README.txt <<'README'
-          Proxy Audio Device Plus V4.3 — 非官方修改版（Apple Silicon）
+          Proxy Audio Device Plus V4.6 — 非官方修改版（Apple Silicon）
 
           此版安裝獨立的 Plus app 和 HAL driver，不取代既有 Proxy Audio Device。
           安裝前請停止播放並切換輸出至 Mac 內建揚聲器，安裝後重開機。
-          開啟 /Applications/Proxy Audio Device Plus.app，視窗標題應有 Plus — V4.3。
-          選擇實體輸出 BenQ EX2710U；在 Buffer size 右側按 Output Gain…。
+          開啟 /Applications/Proxy Audio Device Plus.app，視窗標題應有 Plus — V4.6。
+          選擇實體輸出 BenQ EX2710U；在 Buffer size 右側按 Gain / EQ…。
           將系統輸出切換到 Proxy Audio Device Plus，先降低音量，再從 +2 或 +3 dB 開始。
           不要把任一 Proxy 的輸出設為另一個 Proxy，以免迴路或重複音訊處理。
           比較時只使用一個 Proxy 作為系統輸出，另一個可設成 When proxied device is active。
-          已將 PCM 音量曲線由 /10 修正為 /20，並把音量範圍設為 -50 至 0 dB；0 dB 代表沒有額外增益。
-          正增益自動啟用 0.8 軟削波，可減少硬削波，但仍可能失真，且無法限制後續混音或真峰值。
+          PCM 振幅公式使用 /20，系統基礎音量範圍為 −50 至 0 dB；0% 與靜音仍完全無聲。
+          基礎音量的 scalar/dB 轉換與 PCM 一致；在相同 scalar 且 0 dB 額外增益時，振幅曲線與官方原版相同。
+          系統 dB 讀值不包含額外 Output Gain，亦不代表軟削波後的實際峰值；音量鍵實際步距由 macOS 決定。
+          EQ 預設為 BenQ EX2710U 音樂優化：65 Hz 高通、130 Hz +1.5 dB、350 Hz −2 dB、2.5 kHz +1.5 dB、6.5 kHz −1 dB，預放大 −3 dB。
+          Original 模式完全略過 EQ（20 ms 切換淡化完成後）；不會關閉獨立輸出增益。使用其他輸出如耳機時，請手動選擇 Original。
+          EQ 或正增益啟用時使用 0.8 軟削波，可減少硬削波，但仍可能失真，且無法限制後續混音或真峰值。
           此安裝包未經 Apple 公證。
           若系統拒絕安裝，請勿停用 SIP 或全域 Gatekeeper。
 
@@ -405,15 +598,15 @@ jobs:
           README
           cp upstream-commit.txt gain-source.patch dmg-content/
           cp upstream/LICENSE dmg-content/UPSTREAM-LICENSE.txt
-          hdiutil create -volname 'Proxy Audio Device Plus V4.3' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevicePlus-V4.3-arm64.dmg
-          hdiutil verify dist/ProxyAudioDevicePlus-V4.3-arm64.dmg
-          cp dmg-content/ProxyAudioDevicePlus-V4.3.pkg dist/
+          hdiutil create -volname 'Proxy Audio Device Plus V4.6' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevicePlus-V4.6-arm64.dmg
+          hdiutil verify dist/ProxyAudioDevicePlus-V4.6-arm64.dmg
+          cp dmg-content/ProxyAudioDevicePlus-V4.6.pkg dist/
           cp upstream-commit.txt gain-source.patch payload-files.txt dist/
           (cd dist && shasum -a 256 *.dmg *.pkg > SHA256SUMS.txt)
       - name: Upload Plus DMG and installer
         uses: actions/upload-artifact@v4
         with:
-          name: ProxyAudioDevicePlus-V4.3-arm64
+          name: ProxyAudioDevicePlus-V4.6-arm64
           path: dist/
           if-no-files-found: error
       - name: Upload build diagnostics
