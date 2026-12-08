@@ -108,11 +108,18 @@ jobs:
                   NSView *buffer = self.bufferSizeComboBox;
                   NSView *parent = buffer.window.contentView;
                   if (!parent || [parent viewWithTag:76312]) return;
-                  buffer.window.title = @"Proxy Audio Device Plus — V4";
+                  buffer.window.title = @"Proxy Audio Device Plus — V4.1";
                   NSRect field = [buffer convertRect:buffer.bounds toView:parent];
                   CGFloat x = NSMaxX(field) + 8.0;
                   CGFloat width = NSWidth(parent.bounds) - x - 8.0;
-                  NSButton *button = [[NSButton alloc] initWithFrame:NSMakeRect(x, NSMidY(field)-13.0, MIN(width, 130.0), 26.0)];
+                  if (width < 130.0) {
+                      NSRect frame = buffer.window.frame;
+                      frame.size.width += 130.0 - width;
+                      [buffer.window setFrame:frame display:YES];
+                      field = [buffer convertRect:buffer.bounds toView:parent];
+                      x = NSMaxX(field) + 8.0;
+                  }
+                  NSButton *button = [[NSButton alloc] initWithFrame:NSMakeRect(x, NSMidY(field)-13.0, 130.0, 26.0)];
                   button.title = @"Output Gain…";
                   button.bezelStyle = NSBezelStyleRounded;
                   button.target = self;
@@ -209,8 +216,23 @@ jobs:
               assert new != src, path
               p.write_text(new, encoding='utf-8')
           def one(s, old, new):
-              assert s.count(old) == 1, f'Expected one anchor: {old!r}, got {s.count(old)}'
-              return s.replace(old, new, 1)
+              if s.count(old) == 1:
+                  return s.replace(old, new, 1)
+              # Tolerate formatting differences without accepting missing or ambiguous code.
+              pattern = r'\s*'.join(re.escape(part) for part in re.split(r'\s+', old.strip()))
+              matches = list(re.finditer(pattern, s))
+              assert len(matches) == 1, f'Expected one anchor: {old!r}, got {len(matches)}'
+              m = matches[0]
+              return s[:m.start()] + new.lstrip() + s[m.end():]
+          def guard_output_device(s):
+              pattern = r'(void\s+ProxyAudioDevice::setOutputDevice\s*\(\s*CFStringRef\s+deviceUID\s*\)\s*\{\s*)'
+              matches = list(re.finditer(pattern, s))
+              assert len(matches) == 1, f'setOutputDevice entry: expected 1, got {len(matches)}'
+              guard = ('if (!deviceUID || CFStringCompare(deviceUID, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo || '
+                       'CFStringCompare(deviceUID, CFSTR("ProxyAudioDevice_UID"), 0) == kCFCompareEqualTo) {\n'
+                       '        return;\n    }\n    ')
+              m = matches[0]
+              return s[:m.end()] + guard + s[m.end():]
           def header(s):
               return (s.replace('net.briankendall.ProxyAudioDevice', 'net.local.ProxyAudioDevicePlus.driver')
                        .replace('ProxyAudioBox_UID', 'ProxyAudioPlusBox_UID')
@@ -224,10 +246,10 @@ jobs:
               s = s.replace('CFSTR("Proxy Audio Device")', 'CFSTR("Proxy Audio Device Plus")').replace('CFSTR("Proxy Audio Box")', 'CFSTR("Proxy Audio Plus Box")').replace('CFSTR("Proxy Audio Model")', 'CFSTR("Proxy Audio Plus Model")')
               # Never use either proxy as the target of Plus. Also namespace persisted driver settings.
               s = one(s, 'if (uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo)', 'if (uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(uid, CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo)')
-              s = one(s, '    if (!gPlugIn_Host) {\n        return;\n    }\n\n    {\n        CAMutex::Locker locker(&stateMutex);\n\n        if (outputDeviceUID)', '    if (!gPlugIn_Host || !deviceUID || CFStringCompare(deviceUID, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo || CFStringCompare(deviceUID, CFSTR("ProxyAudioDevice_UID"), 0) == kCFCompareEqualTo) {\n        return;\n    }\n\n    {\n        CAMutex::Locker locker(&stateMutex);\n\n        if (outputDeviceUID)')
+              s = guard_output_device(s)
               s = one(s, 'if (err == noErr && uid) {\n            if (CFStringCompare(uid, currentOutputDeviceUID, 0) == kCFCompareEqualTo)', 'if (err == noErr && uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(uid, CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo) {\n            if (CFStringCompare(uid, currentOutputDeviceUID, 0) == kCFCompareEqualTo)')
               s = one(s, 'CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR(kDevice_UID), 0) != kCFCompareEqualTo)', 'CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo)')
-              s, n = re.subn(r'((?:CopyFromStorage|WriteToStorage)\(gPlugIn_Host,\s*CFSTR\(")([^"]+)("\))', r'\g<1>plus.v4.\g<2>\g<3>', s)
+              s, n = re.subn(r'((?:CopyFromStorage|WriteToStorage)\(\s*gPlugIn_Host,\s*CFSTR\(")([^"]+)("\))', r'\g<1>plus.v4.\g<2>\g<3>', s)
               assert n >= 10, n
               return s
           edit('proxyAudioDevice/ProxyAudioDevice.cpp', driver)
@@ -244,7 +266,7 @@ jobs:
         run: |
           set -euo pipefail
           cd upstream
-          xcodebuild -project proxyAudioDevice.xcodeproj -target 'Proxy Audio Device Settings' -configuration Release -sdk macosx ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SYMROOT="$PWD/build" CONFIGURATION_BUILD_DIR="$PWD/build/Release" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= build | tee ../xcode-build.log
+          xcodebuild -project proxyAudioDevice.xcodeproj -target 'Proxy Audio Device Settings' -configuration Release -sdk macosx ARCHS=arm64 ONLY_ACTIVE_ARCH=NO MACOSX_DEPLOYMENT_TARGET=11.0 SYMROOT="$PWD/build" CONFIGURATION_BUILD_DIR="$PWD/build/Release" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= build | tee ../xcode-build.log
           test -d 'build/Release/ProxyAudioDevice.driver'
           test -d 'build/Release/Proxy Audio Device Settings.app'
           python3 -c 'from pathlib import Path; p=Path("build/Release/Proxy Audio Device Settings.app/Contents/MacOS/Proxy Audio Device Settings"); assert b"showOutputGain:" in p.read_bytes(), "Gain UI missing from compiled app"'
@@ -264,7 +286,7 @@ jobs:
           ditto 'upstream/build/Release/ProxyAudioDevice.driver' "$driver"
           ditto 'upstream/build/Release/Proxy Audio Device Settings.app' "$app"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleName Proxy Audio Device Plus' "$app/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string Proxy Audio Device Plus' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Proxy Audio Device Plus' "$app/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string Proxy Audio Device Plus' "$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleName ProxyAudioDevicePlus' "$driver/Contents/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$driver/Contents/Info.plist")" = 'net.local.ProxyAudioDevicePlus.driver'
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = 'net.local.ProxyAudioDevicePlus.settings'
@@ -293,14 +315,14 @@ jobs:
               entry['BundleOverwriteAction'] = 'upgrade'
           p.write_bytes(plistlib.dumps(entries))
           PY_COMPONENTS
-          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-plus --version 4.0.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevicePlus-V4.pkg
-          pkgutil --payload-files dmg-content/ProxyAudioDevicePlus-V4.pkg | tee payload-files.txt
+          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-plus --version 4.1.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevicePlus-V4.1.pkg
+          pkgutil --payload-files dmg-content/ProxyAudioDevicePlus-V4.1.pkg | tee payload-files.txt
           cat > dmg-content/README.txt <<'README'
-          Proxy Audio Device Plus V4 — 非官方修改版（Apple Silicon）
+          Proxy Audio Device Plus V4.1 — 非官方修改版（Apple Silicon）
 
           此版安裝獨立的 Plus app 和 HAL driver，不取代既有 Proxy Audio Device。
           安裝前請停止播放並切換輸出至 Mac 內建揚聲器，安裝後重開機。
-          開啟 /Applications/Proxy Audio Device Plus.app，視窗標題應有 Plus — V4。
+          開啟 /Applications/Proxy Audio Device Plus.app，視窗標題應有 Plus — V4.1。
           選擇實體輸出 BenQ EX2710U；在 Buffer size 右側按 Output Gain…。
           將系統輸出切換到 Proxy Audio Device Plus，先降低音量，再從 +2 或 +3 dB 開始。
           不要把任一 Proxy 的輸出設為另一個 Proxy，以免迴路或重複音訊處理。
@@ -315,15 +337,15 @@ jobs:
           README
           cp upstream-commit.txt gain-source.patch dmg-content/
           cp upstream/LICENSE dmg-content/UPSTREAM-LICENSE.txt
-          hdiutil create -volname 'Proxy Audio Device Plus V4' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevicePlus-V4-arm64.dmg
-          hdiutil verify dist/ProxyAudioDevicePlus-V4-arm64.dmg
-          cp dmg-content/ProxyAudioDevicePlus-V4.pkg dist/
+          hdiutil create -volname 'Proxy Audio Device Plus V4.1' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevicePlus-V4.1-arm64.dmg
+          hdiutil verify dist/ProxyAudioDevicePlus-V4.1-arm64.dmg
+          cp dmg-content/ProxyAudioDevicePlus-V4.1.pkg dist/
           cp upstream-commit.txt gain-source.patch payload-files.txt dist/
           (cd dist && shasum -a 256 *.dmg *.pkg > SHA256SUMS.txt)
       - name: Upload Plus DMG and installer
         uses: actions/upload-artifact@v4
         with:
-          name: ProxyAudioDevicePlus-V4-arm64
+          name: ProxyAudioDevicePlus-V4.1-arm64
           path: dist/
           if-no-files-found: error
       - name: Upload build diagnostics
