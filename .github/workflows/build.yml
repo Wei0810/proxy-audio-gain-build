@@ -1,4 +1,4 @@
-name: Build Proxy Audio Device Gain DMG
+name: Build Proxy Audio Device Plus DMG
 on:
   workflow_dispatch:
 permissions:
@@ -105,16 +105,22 @@ jobs:
               ui = r(ui, '    [self keepTryingToInitializeUntilSuccess];',
                      '''    [self keepTryingToInitializeUntilSuccess];
               dispatch_async(dispatch_get_main_queue(), ^{
-                  NSMenu *appMenu = NSApp.mainMenu.numberOfItems > 0 ? [[NSApp.mainMenu itemAtIndex:0] submenu] : nil;
-                  if (appMenu && ![appMenu itemWithTag:76312]) {
-                      NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Output Gain… / 輸出增益"
-                                                                 action:@selector(showOutputGain:)
-                                                          keyEquivalent:@""];
-                      item.target = self;
-                      item.tag = 76312;
-                      [appMenu insertItem:item atIndex:MIN(1, appMenu.numberOfItems)];
-                  }
-              });''', 'add menu option')
+                  NSView *buffer = self.bufferSizeComboBox;
+                  NSView *parent = buffer.window.contentView;
+                  if (!parent || [parent viewWithTag:76312]) return;
+                  buffer.window.title = @"Proxy Audio Device Plus — V4";
+                  NSRect field = [buffer convertRect:buffer.bounds toView:parent];
+                  CGFloat x = NSMaxX(field) + 8.0;
+                  CGFloat width = NSWidth(parent.bounds) - x - 8.0;
+                  NSButton *button = [[NSButton alloc] initWithFrame:NSMakeRect(x, NSMidY(field)-13.0, MIN(width, 130.0), 26.0)];
+                  button.title = @"Output Gain…";
+                  button.bezelStyle = NSBezelStyleRounded;
+                  button.target = self;
+                  button.action = @selector(showOutputGain:);
+                  button.tag = 76312;
+                  button.toolTip = @"Adjust output gain from 0 to +12 dB";
+                  [parent addSubview:button];
+              });''', 'add visible gain button')
               methods = '''
           - (void)showOutputGainError {
               NSAlert *alert = [[NSAlert alloc] init];
@@ -188,6 +194,51 @@ jobs:
           git -C upstream diff --check
           git -C upstream diff --stat
           git -C upstream diff > gain-source.patch
+      - name: Isolate Plus app and audio driver identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_ISOLATE'
+          from pathlib import Path
+          import re
+          root = Path('upstream')
+          def edit(path, fn):
+              p = root / path
+              src = p.read_text(encoding='utf-8')
+              new = fn(src)
+              assert new != src, path
+              p.write_text(new, encoding='utf-8')
+          def one(s, old, new):
+              assert s.count(old) == 1, f'Expected one anchor: {old!r}, got {s.count(old)}'
+              return s.replace(old, new, 1)
+          def header(s):
+              return (s.replace('net.briankendall.ProxyAudioDevice', 'net.local.ProxyAudioDevicePlus.driver')
+                       .replace('ProxyAudioBox_UID', 'ProxyAudioPlusBox_UID')
+                       .replace('ProxyAudioDevice_UID', 'ProxyAudioDevicePlus_UID')
+                       .replace('ProxyAudioDevice_ModelUID', 'ProxyAudioDevicePlus_ModelUID'))
+          edit('proxyAudioDevice/ProxyAudioDevice.h', header)
+          edit('proxyAudioDevice.xcodeproj/project.pbxproj', lambda s: s.replace('net.briankendall.ProxyAudioDevice', 'net.local.ProxyAudioDevicePlus.driver').replace('net.briankendall.Proxy-Audio-Device-Settings', 'net.local.ProxyAudioDevicePlus.settings'))
+          edit('proxyAudioDevice/Info.plist', lambda s: s.replace('BAFEF10F-7C8C-4207-944B-43A2A1DF2070', '5861EE8D-7D5A-4A16-A7C8-0FB9670E9041'))
+          def driver(s):
+              s = one(s, '        CFBundleRef bundle = CFBundleGetBundleWithIdentifier(CFSTR(kPlugIn_BundleID));\n        result = CFBundleCopyLocalizedString(\n            bundle, CFSTR("DeviceName"), CFSTR("Proxy Audio Device"), CFSTR("Localizable"));', '        result = CFStringCreateCopy(NULL, CFSTR("Proxy Audio Device Plus"));')
+              s = s.replace('CFSTR("Proxy Audio Device")', 'CFSTR("Proxy Audio Device Plus")').replace('CFSTR("Proxy Audio Box")', 'CFSTR("Proxy Audio Plus Box")').replace('CFSTR("Proxy Audio Model")', 'CFSTR("Proxy Audio Plus Model")')
+              # Never use either proxy as the target of Plus. Also namespace persisted driver settings.
+              s = one(s, 'if (uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo)', 'if (uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(uid, CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo)')
+              s = one(s, '    if (!gPlugIn_Host) {\n        return;\n    }\n\n    {\n        CAMutex::Locker locker(&stateMutex);\n\n        if (outputDeviceUID)', '    if (!gPlugIn_Host || !deviceUID || CFStringCompare(deviceUID, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo || CFStringCompare(deviceUID, CFSTR("ProxyAudioDevice_UID"), 0) == kCFCompareEqualTo) {\n        return;\n    }\n\n    {\n        CAMutex::Locker locker(&stateMutex);\n\n        if (outputDeviceUID)')
+              s = one(s, 'if (err == noErr && uid) {\n            if (CFStringCompare(uid, currentOutputDeviceUID, 0) == kCFCompareEqualTo)', 'if (err == noErr && uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(uid, CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo) {\n            if (CFStringCompare(uid, currentOutputDeviceUID, 0) == kCFCompareEqualTo)')
+              s = one(s, 'CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR(kDevice_UID), 0) != kCFCompareEqualTo)', 'CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo)')
+              s, n = re.subn(r'((?:CopyFromStorage|WriteToStorage)\(gPlugIn_Host,\s*CFSTR\(")([^"]+)("\))', r'\g<1>plus.v4.\g<2>\g<3>', s)
+              assert n >= 10, n
+              return s
+          edit('proxyAudioDevice/ProxyAudioDevice.cpp', driver)
+          edit('shared/AudioDevice.cpp', lambda s: one(s, 'if (!uid || CFStringCompare(uid, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo)', 'if (!uid || CFStringCompare(uid, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo || CFStringCompare(uid, CFSTR("ProxyAudioDevice_UID"), 0) == kCFCompareEqualTo)'))
+          # Give the factory symbol a unique name, without changing the standard HAL plugin type UUID.
+          for path in ('proxyAudioDevice/Info.plist', 'proxyAudioDevice/ProxyAudioDevice.cpp', 'proxyAudioDevice/ProxyAudioDevice.h'):
+              p = root / path
+              p.write_text(p.read_text().replace('ProxyAudio_Create', 'ProxyAudioPlus_Create'))
+          PY_ISOLATE
+          git -C upstream diff --check
+          git -C upstream diff > gain-source.patch
       - name: Build Apple Silicon driver and settings app
         shell: bash
         run: |
@@ -196,38 +247,38 @@ jobs:
           xcodebuild -project proxyAudioDevice.xcodeproj -target 'Proxy Audio Device Settings' -configuration Release -sdk macosx ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SYMROOT="$PWD/build" CONFIGURATION_BUILD_DIR="$PWD/build/Release" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= build | tee ../xcode-build.log
           test -d 'build/Release/ProxyAudioDevice.driver'
           test -d 'build/Release/Proxy Audio Device Settings.app'
+          python3 -c 'from pathlib import Path; p=Path("build/Release/Proxy Audio Device Settings.app/Contents/MacOS/Proxy Audio Device Settings"); assert b"showOutputGain:" in p.read_bytes(), "Gain UI missing from compiled app"'
           for bundle in 'build/Release/ProxyAudioDevice.driver' 'build/Release/Proxy Audio Device Settings.app'; do
             exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist")
             lipo "$bundle/Contents/MacOS/$exe" -verify_arch arm64
             codesign --force --sign - "$bundle"
             codesign --verify --strict --verbose=2 "$bundle"
           done
-      - name: Package installer and DMG
+      - name: Package independent Plus installer and DMG
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p payload/Library/Audio/Plug-Ins/HAL payload/Applications scripts dist dmg-content
-          ditto 'upstream/build/Release/ProxyAudioDevice.driver' 'payload/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver'
-          ditto 'upstream/build/Release/Proxy Audio Device Settings.app' 'payload/Applications/Proxy Audio Device Settings.app'
+          driver='payload/Library/Audio/Plug-Ins/HAL/ProxyAudioDevicePlus.driver'
+          app='payload/Applications/Proxy Audio Device Plus.app'
+          ditto 'upstream/build/Release/ProxyAudioDevice.driver' "$driver"
+          ditto 'upstream/build/Release/Proxy Audio Device Settings.app' "$app"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleName Proxy Audio Device Plus' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string Proxy Audio Device Plus' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleName ProxyAudioDevicePlus' "$driver/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$driver/Contents/Info.plist")" = 'net.local.ProxyAudioDevicePlus.driver'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = 'net.local.ProxyAudioDevicePlus.settings'
+          for bundle in "$app" "$driver"; do
+            codesign --force --sign - "$bundle"
+            codesign --verify --strict --verbose=2 "$bundle"
+          done
           cat > scripts/preinstall <<'PREINSTALL'
           #!/bin/bash
           set -euo pipefail
-          # Package supports installation only on the active startup volume.
           if [[ "${3:-/}" != / ]]; then
             echo 'Install on the currently booted macOS volume only.' >&2
             exit 1
           fi
-          base='/Library/Application Support/Proxy Audio Device Gain Backups'
-          mkdir -p "$base"
-          backup="$(mktemp -d "$base/backup-XXXXXXXX")"
-          chmod 755 "$backup"
-          for item in '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver' '/Applications/Proxy Audio Device Settings.app'; do
-            if [[ -e "$item" ]]; then
-              /usr/bin/ditto "$item" "$backup/$(basename "$item")"
-            fi
-          done
-          printf '%s\n' "$backup" > "$base/latest.txt"
-          echo "Backup: $backup"
           PREINSTALL
           chmod 755 scripts/preinstall
           pkgbuild --analyze --root payload components.plist
@@ -242,55 +293,37 @@ jobs:
               entry['BundleOverwriteAction'] = 'upgrade'
           p.write_bytes(plistlib.dumps(entries))
           PY_COMPONENTS
-          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-gain --version 1.0.0 --install-location / --ownership recommended dmg-content/ProxyAudioDeviceGain.pkg
+          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-plus --version 4.0.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevicePlus-V4.pkg
+          pkgutil --payload-files dmg-content/ProxyAudioDevicePlus-V4.pkg | tee payload-files.txt
           cat > dmg-content/README.txt <<'README'
-          Proxy Audio Device Gain — 非官方修改版（Apple Silicon）
+          Proxy Audio Device Plus V4 — 非官方修改版（Apple Silicon）
 
-          安裝：先關閉 Proxy Audio Device Settings、降低喇叭或耳機音量，將系統輸出切換到其他裝置。
-          雙擊 ProxyAudioDeviceGain.pkg，選目前開機的磁碟安裝，完成後重新啟動 Mac。
-          開啟 /Applications/Proxy Audio Device Settings.app，在頂部應用程式選單選擇 Output Gain… / 輸出增益。
-          選 0 至 +12 dB；先從 +2 或 +3 dB 開始。超出訊號餘裕可能削波失真。
-          若 macOS 阻擋未公證的 PKG，確認為你自己 GitHub Actions 建置的產物後，依系統設定 > 隱私權與安全性提供的選項處理。
-          無需停用 SIP 或全域 Gatekeeper。若系統仍不允許安裝，不要強行繞過。
+          此版安裝獨立的 Plus app 和 HAL driver，不取代既有 Proxy Audio Device。
+          安裝前請停止播放並切換輸出至 Mac 內建揚聲器，安裝後重開機。
+          開啟 /Applications/Proxy Audio Device Plus.app，視窗標題應有 Plus — V4。
+          選擇實體輸出 BenQ EX2710U；在 Buffer size 右側按 Output Gain…。
+          將系統輸出切換到 Proxy Audio Device Plus，先降低音量，再從 +2 或 +3 dB 開始。
+          不要把任一 Proxy 的輸出設為另一個 Proxy，以免迴路或重複音訊處理。
+          比較時只使用一個 Proxy 作為系統輸出，另一個可設成 When proxied device is active。
+          正增益可能造成削波失真。此安裝包未經 Apple 公證。
+          若系統拒絕安裝，請勿停用 SIP 或全域 Gatekeeper。
 
-          還原：安裝前會備份舊 app 與 driver 到 /Library/Application Support/Proxy Audio Device Gain Backups/backup-XXXXXXXX。
-          latest.txt 記載本次備份位置。先將輸出切換到其他裝置、關閉設定程式，再依 RESTORE.txt 還原，或重新安裝官方版本。
-          官方下載：https://github.com/briankendall/proxy-audio-device/releases
-          README
-          cat > dmg-content/RESTORE.txt <<'RESTORE'
-          若要還原官方版本，優先從官方 Releases 重新安裝：
+          移除 Plus：切換至實體音訊輸出，關閉 Plus app，將 Plus app 移到垃圾桶；
+          使用 Finder 前往 /Library/Audio/Plug-Ins/HAL，僅移除 ProxyAudioDevicePlus.driver，重開機。
+          舊版檔案不需移除。若舊版曾被 V1–V3 取代，可另行安裝官方版本：
           https://github.com/briankendall/proxy-audio-device/releases
-
-          如需使用此次安裝前的備份，先關閉設定程式並切換音訊輸出到其他裝置，
-          在終端機執行以下指令查看備份位置與內容：
-
-            backup="$(cat '/Library/Application Support/Proxy Audio Device Gain Backups/latest.txt')"
-            printf '%s\n' "$backup"
-            ls -la "$backup"
-
-          確認路徑正確、且備份內有兩個完整的舊 bundle，再執行：
-
-            if [[ -d "$backup/ProxyAudioDevice.driver" && -d "$backup/Proxy Audio Device Settings.app" ]]; then
-              sudo mv '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver' "$backup/modified-$(date +%s).driver" && \
-              sudo mv '/Applications/Proxy Audio Device Settings.app' "$backup/modified-$(date +%s).app" && \
-              sudo ditto "$backup/ProxyAudioDevice.driver" '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver' && \
-              sudo ditto "$backup/Proxy Audio Device Settings.app" '/Applications/Proxy Audio Device Settings.app' && \
-              sudo chown -R root:wheel '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver'
-            fi
-
-          重新開機。若任一指令失敗，停止並重新安裝官方版本。
-          RESTORE
+          README
           cp upstream-commit.txt gain-source.patch dmg-content/
           cp upstream/LICENSE dmg-content/UPSTREAM-LICENSE.txt
-          hdiutil create -volname 'Proxy Audio Device Gain' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDeviceGain-arm64.dmg
-          hdiutil verify dist/ProxyAudioDeviceGain-arm64.dmg
-          cp dmg-content/ProxyAudioDeviceGain.pkg dist/
-          cp upstream-commit.txt gain-source.patch dist/
+          hdiutil create -volname 'Proxy Audio Device Plus V4' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevicePlus-V4-arm64.dmg
+          hdiutil verify dist/ProxyAudioDevicePlus-V4-arm64.dmg
+          cp dmg-content/ProxyAudioDevicePlus-V4.pkg dist/
+          cp upstream-commit.txt gain-source.patch payload-files.txt dist/
           (cd dist && shasum -a 256 *.dmg *.pkg > SHA256SUMS.txt)
-      - name: Upload DMG and installer
+      - name: Upload Plus DMG and installer
         uses: actions/upload-artifact@v4
         with:
-          name: ProxyAudioDeviceGain-arm64
+          name: ProxyAudioDevicePlus-V4-arm64
           path: dist/
           if-no-files-found: error
       - name: Upload build diagnostics
