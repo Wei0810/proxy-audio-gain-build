@@ -1,4 +1,4 @@
-name: Build Proxy Audio Device Plus DMG
+name: Build Proxy Audio Device V4.7 Replacement DMG
 on:
   workflow_dispatch:
 permissions:
@@ -138,7 +138,7 @@ jobs:
                   NSView *buffer = self.bufferSizeComboBox;
                   NSView *parent = buffer.window.contentView;
                   if (!parent || [parent viewWithTag:76312]) return;
-                  buffer.window.title = @"Proxy Audio Device Plus — V4.6";
+                  buffer.window.title = @"Proxy Audio Device Settings — V4.7";
                   NSRect field = [buffer convertRect:buffer.bounds toView:parent];
                   CGFloat x = NSMaxX(field) + 8.0;
                   CGFloat width = NSWidth(parent.bounds) - x - 8.0;
@@ -231,7 +231,7 @@ jobs:
           git -C upstream diff --check
           git -C upstream diff --stat
           git -C upstream diff > gain-source.patch
-      - name: Add BenQ stereo EQ and Original mode
+      - name: Add four stereo EQ modes
         shell: bash
         run: |
           set -euo pipefail
@@ -265,35 +265,46 @@ jobs:
                       return y;
                   }
               };
-              Biquad bands[2][5];
-              double rate=0, blend=0;
-              void reset() { rate=0; blend=0; }
+              Biquad bands[3][2][6];
+              double rate=0, weight[4]={1,0,0,0};
+              void reset() { rate=0; weight[0]=1; for(int i=1;i<4;++i) weight[i]=0; }
               void configure(double fs) {
-                  rate=fs; blend=0;
-                  for(auto &ch:bands) {
-                      ch[0].highpass(fs,65,0.70710678);
-                      ch[1].peak(fs,130,0.9,1.5);
-                      ch[2].peak(fs,350,1.0,-2.0);
-                      ch[3].peak(fs,2500,0.9,1.5);
-                      ch[4].peak(fs,6500,1.0,-1.0);
+                  reset(); rate=fs;
+                  // Original is dry. Each wet preset has an independent stereo filter bank.
+                  for(int m=0;m<3;++m) for(auto &ch:bands[m]) {
+                      const double f[3][6]={{55,130,350,2500,6500,10000},{55,115,350,2500,6500,10000},{65,130,350,2500,6500,10000}};
+                      const double g[3][5]={{2,-2.5,1.5,1.5,1},{3.5,-2,0.5,0,0},{1.5,-2,1.5,-1,0}};
+                      ch[0].highpass(fs,f[m][0],0.70710678);
+                      const double q[5]={0.9,1.0,0.9,1.0,0.8};
+                      for(int j=1;j<6;++j) ch[j].peak(fs,std::min(f[m][j],fs*0.45),q[j-1],g[m][j-1]);
                   }
               }
-              bool process(float *p,std::size_t frames,double fs,bool enabled) {
+              bool process(float *p,std::size_t frames,double fs,int mode) {
                   if (!p || !std::isfinite(fs) || fs<16000 || fs>384000) { reset(); return false; }
-                  if (rate!=fs) { if (!enabled) {reset(); return false;} configure(fs); }
-                  if (!enabled && blend==0) return false;
-                  const double delta=1.0/(0.02*fs), target=enabled?1.0:0.0;
-                  const double preamp=0.7079457843841379; // -3 dB
+                  if (mode<0 || mode>3) mode=0;
+                  if (rate!=fs) { if (mode==0) {reset(); return false;} configure(fs); }
+                  if (mode==0 && weight[0]==1) return false;
+                  const double delta=1.0/(0.02*fs);
+                  const double preamp[3]={0.7079457843841379,0.6309573444801932,0.7079457843841379};
                   for(std::size_t i=0;i<frames;++i) {
-                      blend=target>blend?std::min(target,blend+delta):std::max(target,blend-delta);
+                      // Move all weights toward the selected one, preserving a unity sum.
+                      double oldOther=1.0-weight[mode];
+                      double newOther=std::max(0.0,oldOther-delta);
+                      double ratio=oldOther>0?newOther/oldOther:0;
+                      for(int m=0;m<4;++m) if(m!=mode) weight[m]*=ratio;
+                      weight[mode]=1.0-newOther;
                       for(int ch=0;ch<2;++ch) {
                           const double raw=std::isfinite(p[2*i+ch])?p[2*i+ch]:0;
-                          double wet=raw*preamp;
-                          for(auto &b:bands[ch]) wet=b.run(wet);
-                          p[2*i+ch]=static_cast<float>(raw+(wet-raw)*blend);
+                          double mixed=raw*weight[0];
+                          for(int m=0;m<3;++m) {
+                              double wet=raw*preamp[m];
+                              for(auto &b:bands[m][ch]) wet=b.run(wet);
+                              mixed+=weight[m+1]*wet;
+                          }
+                          p[2*i+ch]=static_cast<float>(mixed);
                       }
                   }
-                  if (!enabled && blend==0) reset();
+                  if(mode==0 && weight[0]==1) reset();
                   return true;
               }
           };
@@ -317,7 +328,7 @@ jobs:
               if (currentInputDeviceChannelCount == 2) {
                   eqActive = plusEQ.process(reinterpret_cast<Float32 *>(workBuffer),
                                              currentOutputDeviceBufferFrameSize, currentInputDeviceSampleRate,
-                                             eqPreset.load(std::memory_order_relaxed) == 1);
+                                             eqPreset.load(std::memory_order_relaxed));
               } else {
                   plusEQ.reset();
               }
@@ -335,13 +346,13 @@ jobs:
                       }
                       CFRelease(savedEQ);
                   }
-                  eqPreset.store(mode == 0 ? 0 : 1, std::memory_order_relaxed);
+                  eqPreset.store(mode >= 0 && mode <= 3 ? mode : 1, std::memory_order_relaxed);
               }''')
           c=one(c,'        action = ConfigType::outputGainDb;','''        action = ConfigType::outputGainDb;
               } else if (CFStringCompare(actionString, CFSTR("eqPreset"), 0) == kCFCompareEqualTo) {
                   action = ConfigType::eqPreset;''')
           c=one(c,'        case ConfigType::outputGainDb: {','''        case ConfigType::eqPreset: {
-                      SInt32 mode = CFStringGetIntValue(value) == 0 ? 0 : 1;
+                      SInt32 mode = std::max<SInt32>(0, std::min<SInt32>(3, CFStringGetIntValue(value)));
                       eqPreset.store(mode, std::memory_order_relaxed);
                       CFNumberRef stored = CFNumberCreate(nullptr, kCFNumberSInt32Type, &mode);
                       if (stored) {
@@ -360,13 +371,13 @@ jobs:
           ''')
           c=one(c,'    DebugMsg("ProxyAudio: resetInputData");\n    CAMutex::Locker locker(&IOMutex);','    DebugMsg("ProxyAudio: resetInputData");\n    CAMutex::Locker locker(&IOMutex);\n    plusEQ.reset();')
           u=one(u,'button.title = @"Output Gain…";','button.title = @"Gain / EQ…";')
-          u=one(u,'button.toolTip = @"Adjust output gain from 0 to +12 dB";','button.toolTip = @"Output gain and BenQ EQ preset";')
+          u=one(u,'button.toolTip = @"Adjust output gain from 0 to +12 dB";','button.toolTip = @"Output gain and EQ presets";')
           u=one(u,'    NSAlert *alert = [[NSAlert alloc] init];\n    alert.messageText = @"Output Gain / 輸出增益";','''    if (!AudioDevice::setIdentifyValue(box, getpid()) ||
                   !AudioDevice::setIdentifyValue(box, -((SInt32)ProxyAudioDevice::ConfigType::eqPreset))) {
                   [self showOutputGainError]; return;
               }
               NSString *eqSaved = (__bridge_transfer NSString *)AudioDevice::copyObjectName(box);
-              if (![eqSaved isEqualToString:@"0"] && ![eqSaved isEqualToString:@"1"]) {
+              if (![@[@"0", @"1", @"2", @"3"] containsObject:eqSaved ?: @""]) {
                   [self showOutputGainError]; return;
               }
               NSAlert *alert = [[NSAlert alloc] init];
@@ -375,7 +386,7 @@ jobs:
               picker.frame = NSMakeRect(0, 52, 300, 28);
               [controls addSubview:picker];
               NSPopUpButton *eqPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 12, 300, 28) pullsDown:NO];
-              [eqPicker addItemsWithTitles:@[@"Original / 原音 (EQ Off)", @"BenQ EX2710U / 音樂優化"]];
+              [eqPicker addItemsWithTitles:@[@"Original / 原音 (EQ Off)", @"Japanese Music / 明亮日系", @"Deep Bass / 低音", @"Warm / 柔和"]];
               [eqPicker selectItemAtIndex:[eqSaved integerValue]];
               [controls addSubview:eqPicker];
               alert.accessoryView = controls;''')
@@ -383,7 +394,7 @@ jobs:
                   [self showOutputGainError]; return;
               }
               NSInteger eqSelected = eqPicker.indexOfSelectedItem;
-              if (eqSelected < 0 || eqSelected > 1 || !AudioDevice::setIdentifyValue(box, getpid())) {
+              if (eqSelected < 0 || eqSelected > 3 || !AudioDevice::setIdentifyValue(box, getpid())) {
                   [self showOutputGainError]; return;
               }
               NSString *eqCommand = [NSString stringWithFormat:@"eqPreset=%ld", (long)eqSelected];
@@ -396,14 +407,14 @@ jobs:
               if (![eqReadback isEqualToString:[NSString stringWithFormat:@"%ld", (long)eqSelected]]) {
                   [self showOutputGainError];
               }''')
-          u=one(u,'正增益自動啟用 0.8 軟削波。','EQ 預設為 BenQ；使用其他喇叭或耳機時可選 Original。EQ 有 −3 dB 預留空間。EQ 或正增益啟用時使用 0.8 軟削波。')
+          u=one(u,'正增益自動啟用 0.8 軟削波。','EQ 預設為 Japanese Music；其他喇叭或耳機可選 Original。EQ 有 −3 或 −4 dB 預留空間。EQ 或正增益啟用時使用 0.8 軟削波。')
           for p,s in zip((header,driver,window),(h,c,u)): p.write_text(s)
           print('EQ source patch applied')
           EQ_PATCH
           python3 eq_patch.py upstream
           git -C upstream add -N proxyAudioDevice/PlusEQ.h
           git -C upstream diff --check
-      - name: Isolate Plus app and audio driver identities
+      - name: Repair UID lookup and prevent Proxy chaining
         shell: bash
         run: |
           set -euo pipefail
@@ -431,35 +442,18 @@ jobs:
               matches = list(re.finditer(pattern, s))
               assert len(matches) == 1, f'setOutputDevice entry: expected 1, got {len(matches)}'
               guard = ('if (!deviceUID || CFStringCompare(deviceUID, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo || '
-                       'CFStringCompare(deviceUID, CFSTR("ProxyAudioDevice_UID"), 0) == kCFCompareEqualTo) {\n'
+                       'CFStringCompare(deviceUID, CFSTR("ProxyAudioDevicePlus_UID"), 0) == kCFCompareEqualTo) {\n'
                        '        return;\n    }\n    ')
               m = matches[0]
               return s[:m.end()] + guard + s[m.end():]
-          def header(s):
-              return (s.replace('net.briankendall.ProxyAudioDevice', 'net.local.ProxyAudioDevicePlus.driver')
-                       .replace('ProxyAudioBox_UID', 'ProxyAudioPlusBox_UID')
-                       .replace('ProxyAudioDevice_UID', 'ProxyAudioDevicePlus_UID')
-                       .replace('ProxyAudioDevice_ModelUID', 'ProxyAudioDevicePlus_ModelUID'))
-          edit('proxyAudioDevice/ProxyAudioDevice.h', header)
-          edit('proxyAudioDevice.xcodeproj/project.pbxproj', lambda s: s.replace('net.briankendall.ProxyAudioDevice', 'net.local.ProxyAudioDevicePlus.driver').replace('net.briankendall.Proxy-Audio-Device-Settings', 'net.local.ProxyAudioDevicePlus.settings'))
-          edit('proxyAudioDevice/Info.plist', lambda s: s.replace('BAFEF10F-7C8C-4207-944B-43A2A1DF2070', '5861EE8D-7D5A-4A16-A7C8-0FB9670E9041'))
           def driver(s):
-              s = one(s, '        CFBundleRef bundle = CFBundleGetBundleWithIdentifier(CFSTR(kPlugIn_BundleID));\n        result = CFBundleCopyLocalizedString(\n            bundle, CFSTR("DeviceName"), CFSTR("Proxy Audio Device"), CFSTR("Localizable"));', '        result = CFStringCreateCopy(NULL, CFSTR("Proxy Audio Device Plus"));')
-              s = s.replace('CFSTR("Proxy Audio Device")', 'CFSTR("Proxy Audio Device Plus")').replace('CFSTR("Proxy Audio Box")', 'CFSTR("Proxy Audio Plus Box")').replace('CFSTR("Proxy Audio Model")', 'CFSTR("Proxy Audio Plus Model")')
-              # Never use either proxy as the target of Plus. Also namespace persisted driver settings.
-              s = one(s, 'if (uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo)', 'if (uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(uid, CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo)')
+              s = one(s, 'if (uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo)', 'if (uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(uid, CFSTR("ProxyAudioDevicePlus_UID"), 0) != kCFCompareEqualTo)')
               s = guard_output_device(s)
-              s = one(s, 'if (err == noErr && uid) {\n            if (CFStringCompare(uid, currentOutputDeviceUID, 0) == kCFCompareEqualTo)', 'if (err == noErr && uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(uid, CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo) {\n            if (CFStringCompare(uid, currentOutputDeviceUID, 0) == kCFCompareEqualTo)')
-              s = one(s, 'CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR(kDevice_UID), 0) != kCFCompareEqualTo)', 'CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR("ProxyAudioDevice_UID"), 0) != kCFCompareEqualTo)')
-              s, n = re.subn(r'((?:CopyFromStorage|WriteToStorage)\(\s*gPlugIn_Host,\s*CFSTR\(")([^"]+)("\))', r'\g<1>plus.v4.\g<2>\g<3>', s)
-              assert n >= 10, n
+              s = one(s, 'if (err == noErr && uid) {\n            if (CFStringCompare(uid, currentOutputDeviceUID, 0) == kCFCompareEqualTo)', 'if (err == noErr && uid && CFStringCompare(uid, CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(uid, CFSTR("ProxyAudioDevicePlus_UID"), 0) != kCFCompareEqualTo) {\n            if (CFStringCompare(uid, currentOutputDeviceUID, 0) == kCFCompareEqualTo)')
+              s = one(s, 'CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR(kDevice_UID), 0) != kCFCompareEqualTo)', 'CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR(kDevice_UID), 0) != kCFCompareEqualTo && CFStringCompare(CFStringRef(CFPropertyListRef(data)), CFSTR("ProxyAudioDevicePlus_UID"), 0) != kCFCompareEqualTo)')
               return s
           edit('proxyAudioDevice/ProxyAudioDevice.cpp', driver)
-          edit('shared/AudioDevice.cpp', lambda s: one(s, 'if (!uid || CFStringCompare(uid, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo)', 'if (!uid || CFStringCompare(uid, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo || CFStringCompare(uid, CFSTR("ProxyAudioDevice_UID"), 0) == kCFCompareEqualTo)'))
-          # Give the factory symbol a unique name, without changing the standard HAL plugin type UUID.
-          for path in ('proxyAudioDevice/Info.plist', 'proxyAudioDevice/ProxyAudioDevice.cpp', 'proxyAudioDevice/ProxyAudioDevice.h'):
-              p = root / path
-              p.write_text(p.read_text().replace('ProxyAudio_Create', 'ProxyAudioPlus_Create'))
+          edit('shared/AudioDevice.cpp', lambda s: one(s, 'if (!uid || CFStringCompare(uid, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo)', 'if (!uid || CFStringCompare(uid, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo || CFStringCompare(uid, CFSTR("ProxyAudioDevicePlus_UID"), 0) == kCFCompareEqualTo)'))
           # Repair upstream HAL UID queries, and use exact UID enumeration if the
           # system translation does not return the expected box.
           p = root / 'proxyAudioDevice/ProxyAudioDevice.cpp'
@@ -529,23 +523,20 @@ jobs:
             codesign --force --sign - "$bundle"
             codesign --verify --strict --verbose=2 "$bundle"
           done
-      - name: Package independent Plus installer and DMG
+      - name: Package replacement installer and DMG
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p payload/Library/Audio/Plug-Ins/HAL payload/Applications scripts dist dmg-content
-          driver='payload/Library/Audio/Plug-Ins/HAL/ProxyAudioDevicePlus.driver'
-          app='payload/Applications/Proxy Audio Device Plus.app'
+          driver='payload/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver'
+          app='payload/Applications/Proxy Audio Device Settings.app'
           ditto 'upstream/build/Release/ProxyAudioDevice.driver' "$driver"
           ditto 'upstream/build/Release/Proxy Audio Device Settings.app' "$app"
-          /usr/libexec/PlistBuddy -c 'Set :CFBundleName Proxy Audio Device Plus' "$app/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Proxy Audio Device Plus' "$app/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string Proxy Audio Device Plus' "$app/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Set :CFBundleName ProxyAudioDevicePlus' "$driver/Contents/Info.plist"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$driver/Contents/Info.plist")" = 'net.local.ProxyAudioDevicePlus.driver'
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = 'net.local.ProxyAudioDevicePlus.settings'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$driver/Contents/Info.plist")" = 'net.briankendall.ProxyAudioDevice'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = 'net.briankendall.Proxy-Audio-Device-Settings'
           for bundle in "$app" "$driver"; do
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 4.6.0' "$bundle/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 4.6.0' "$bundle/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 4.6.0' "$bundle/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 4.6.0' "$bundle/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 4.7.0' "$bundle/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 4.7.0' "$bundle/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 4.7.0' "$bundle/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 4.7.0' "$bundle/Contents/Info.plist"
             codesign --force --sign - "$bundle"
             codesign --verify --strict --verbose=2 "$bundle"
           done
@@ -556,6 +547,17 @@ jobs:
             echo 'Install on the currently booted macOS volume only.' >&2
             exit 1
           fi
+          base='/Library/Application Support/Proxy Audio Device Gain Backups'
+          mkdir -p "$base"
+          backup="$(mktemp -d "$base/backup-XXXXXXXX")"
+          chmod 755 "$backup"
+          for item in '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver' '/Applications/Proxy Audio Device Settings.app'; do
+            if [[ -e "$item" ]]; then
+              /usr/bin/ditto "$item" "$backup/$(basename "$item")"
+            fi
+          done
+          printf '%s\n' "$backup" > "$base/latest.txt"
+          echo "Backup: $backup"
           PREINSTALL
           chmod 755 scripts/preinstall
           pkgbuild --analyze --root payload components.plist
@@ -570,43 +572,40 @@ jobs:
               entry['BundleOverwriteAction'] = 'upgrade'
           p.write_bytes(plistlib.dumps(entries))
           PY_COMPONENTS
-          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-plus --version 4.6.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevicePlus-V4.6.pkg
-          pkgutil --payload-files dmg-content/ProxyAudioDevicePlus-V4.6.pkg | tee payload-files.txt
+          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-gain --version 4.7.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevice-V4.7.pkg
+          pkgutil --payload-files dmg-content/ProxyAudioDevice-V4.7.pkg | tee payload-files.txt
           cat > dmg-content/README.txt <<'README'
-          Proxy Audio Device Plus V4.6 — 非官方修改版（Apple Silicon）
+          Proxy Audio Device V4.7 — 非官方修改版（Apple Silicon）
 
-          此版安裝獨立的 Plus app 和 HAL driver，不取代既有 Proxy Audio Device。
-          安裝前請停止播放並切換輸出至 Mac 內建揚聲器，安裝後重開機。
-          開啟 /Applications/Proxy Audio Device Plus.app，視窗標題應有 Plus — V4.6。
+          此版覆蓋原版 app 與 HAL driver，保留原本的 Bundle ID、音訊裝置 UID 及既有原版設定。
+          安裝前請停止播放、關閉兩版設定程式並切換輸出至 Mac 內建揚聲器，安裝後重開機。
+          開啟 /Applications/Proxy Audio Device Settings.app，視窗標題應有 V4.7。
           選擇實體輸出 BenQ EX2710U；在 Buffer size 右側按 Gain / EQ…。
-          將系統輸出切換到 Proxy Audio Device Plus，先降低音量，再從 +2 或 +3 dB 開始。
-          不要把任一 Proxy 的輸出設為另一個 Proxy，以免迴路或重複音訊處理。
-          比較時只使用一個 Proxy 作為系統輸出，另一個可設成 When proxied device is active。
-          PCM 振幅公式使用 /20，系統基礎音量範圍為 −50 至 0 dB；0% 與靜音仍完全無聲。
-          基礎音量的 scalar/dB 轉換與 PCM 一致；在相同 scalar 且 0 dB 額外增益時，振幅曲線與官方原版相同。
-          系統 dB 讀值不包含額外 Output Gain，亦不代表軟削波後的實際峰值；音量鍵實際步距由 macOS 決定。
-          EQ 預設為 BenQ EX2710U 音樂優化：65 Hz 高通、130 Hz +1.5 dB、350 Hz −2 dB、2.5 kHz +1.5 dB、6.5 kHz −1 dB，預放大 −3 dB。
-          Original 模式完全略過 EQ（20 ms 切換淡化完成後）；不會關閉獨立輸出增益。使用其他輸出如耳機時，請手動選擇 Original。
-          EQ 或正增益啟用時使用 0.8 軟削波，可減少硬削波，但仍可能失真，且無法限制後續混音或真峰值。
-          此安裝包未經 Apple 公證。
-          若系統拒絕安裝，請勿停用 SIP 或全域 Gatekeeper。
-
-          移除 Plus：切換至實體音訊輸出，關閉 Plus app，將 Plus app 移到垃圾桶；
-          使用 Finder 前往 /Library/Audio/Plug-Ins/HAL，僅移除 ProxyAudioDevicePlus.driver，重開機。
-          舊版檔案不需移除。若舊版曾被 V1–V3 取代，可另行安裝官方版本：
+          將系統輸出切換到 Proxy Audio Device，先降低音量並確認增益設定，再試聽。
+          此版不會刪除既有 Plus app 或 driver。確認新版可用後再移除 Plus，避免選錯裝置。
+          不要把任一 Proxy 的輸出設為另一個 Proxy。
+          PCM 振幅公式使用 /20，基礎音量範圍 −50 至 0 dB；0% 與靜音仍完全無聲。
+          EQ 模式：Original（不經 EQ）、Japanese Music（預設，明亮日系）、Deep Bass（低音）、Warm（柔和）。
+          Japanese Music：55 Hz 高通、130 Hz +2 dB、350 Hz −2.5 dB、2.5 kHz +1.5 dB、6.5 kHz +1.5 dB、10 kHz +1 dB，預留 −3 dB。
+          Deep Bass 預留 −4 dB；Warm 預留 −3 dB。使用其他喇叭或耳機時可選 Original。
+          Original 不會關閉獨立輸出增益。EQ 或正增益使用 0.8 軟削波，仍可能失真。
+          預設 EQ 是新安裝的預設值，已有 EQ 設定時則沿用。此 EQ 未依實測頻響校正。
+          此安裝包未經 Apple 公證。若系統拒絕安裝，請勿停用 SIP 或全域 Gatekeeper。
+          安裝前備份位置：/Library/Application Support/Proxy Audio Device Gain Backups/latest.txt。
+          如需還原，先切換至實體音訊輸出，關閉設定程式，重新安裝官方版本：
           https://github.com/briankendall/proxy-audio-device/releases
           README
           cp upstream-commit.txt gain-source.patch dmg-content/
           cp upstream/LICENSE dmg-content/UPSTREAM-LICENSE.txt
-          hdiutil create -volname 'Proxy Audio Device Plus V4.6' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevicePlus-V4.6-arm64.dmg
-          hdiutil verify dist/ProxyAudioDevicePlus-V4.6-arm64.dmg
-          cp dmg-content/ProxyAudioDevicePlus-V4.6.pkg dist/
+          hdiutil create -volname 'Proxy Audio Device V4.7' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevice-V4.7-arm64.dmg
+          hdiutil verify dist/ProxyAudioDevice-V4.7-arm64.dmg
+          cp dmg-content/ProxyAudioDevice-V4.7.pkg dist/
           cp upstream-commit.txt gain-source.patch payload-files.txt dist/
           (cd dist && shasum -a 256 *.dmg *.pkg > SHA256SUMS.txt)
-      - name: Upload Plus DMG and installer
+      - name: Upload replacement DMG and installer
         uses: actions/upload-artifact@v4
         with:
-          name: ProxyAudioDevicePlus-V4.6-arm64
+          name: ProxyAudioDevice-V4.7-arm64
           path: dist/
           if-no-files-found: error
       - name: Upload build diagnostics
