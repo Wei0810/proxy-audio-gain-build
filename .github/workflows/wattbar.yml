@@ -1,0 +1,480 @@
+name: Build WattBar DMG
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS build host (Intel cross-build or Apple Silicon)
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+        default: macos-15-intel
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 40
+    steps:
+      - name: Generate source and build arm64 DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p wattbar-source
+          cd wattbar-source
+          cat > 'Metrics.swift' <<'WATTBAR_FILE_0_END'
+          import Foundation
+          
+          struct Sample {
+              let date: Date
+              let values: [String: Any]
+              let raw: String
+              init?(line: Data, date: Date = Date()) {
+                  guard let obj = try? JSONSerialization.jsonObject(with: line),
+                        let dict = obj as? [String: Any],
+                        dict["sys_power"] != nil || dict["cpu_power"] != nil || dict["temp"] != nil else { return nil }
+                  self.values = dict; self.date = date
+                  self.raw = String(data: line, encoding: .utf8) ?? ""
+              }
+              static func number(_ value: Any?) -> Double? {
+                  guard let n = value as? NSNumber, n.doubleValue.isFinite else { return nil }
+                  return n.doubleValue
+              }
+              func n(_ key: String) -> Double? { Self.number(values[key]) }
+              func nested(_ key: String, _ field: String) -> Double? { Self.number((values[key] as? [String: Any])?[field]) }
+              var systemPower: Double? { guard let p = n("sys_power"), p > 0 else { return nil }; return p }
+              var chipPower: Double? { n("chip_power") ?? n("all_power") }
+              var cpuTemp: Double? { nested("temp", "cpu_temp_avg").flatMap { $0 > 0 && $0 < 150 ? $0 : nil } }
+              var gpuTemp: Double? { nested("temp", "gpu_temp_avg").flatMap { $0 > 0 && $0 < 150 ? $0 : nil } }
+              var fanList: [[String: Any]] { values["fans"] as? [[String: Any]] ?? [] }
+              var tiers: [[String: Any]] { values["cpu_tiers"] as? [[String: Any]] ?? [] }
+              static func fmt(_ value: Double?, _ unit: String, _ digits: Int = 1) -> String {
+                  guard let v = value else { return "—" }
+                  return String(format: "%.*f", digits, v) + unit
+              }
+              static func bytes(_ value: Double?, rate: Bool = false) -> String {
+                  guard let n = value, n >= 0 else { return "—" }
+                  let suffix = rate ? "/s" : ""
+                  if n >= 1073741824 { return fmt(n / 1073741824, " GiB" + suffix, 1) }
+                  if n >= 1048576 { return fmt(n / 1048576, " MiB" + suffix, 1) }
+                  if n >= 1024 { return fmt(n / 1024, " KiB" + suffix, 1) }
+                  return fmt(n, " B" + suffix, 0)
+              }
+          }
+          WATTBAR_FILE_0_END
+          cat > 'main.swift' <<'WATTBAR_FILE_1_END'
+          import AppKit
+          import SwiftUI
+          import Combine
+          import Carbon.HIToolbox
+          import ServiceManagement
+          
+          final class Monitor: ObservableObject {
+              @Published private(set) var latest: Sample?
+              @Published private(set) var history: [Sample] = []
+              @Published private(set) var message = "正在讀取感測器…"
+              @Published private(set) var interval = 2
+              @Published private(set) var mode = 3
+              @Published private(set) var loginEnabled = false
+              @Published var hotkeyMessage = "⌃⌘M 開啟面板 · ⌃⌘P 切換顯示"
+              @Published var notice = ""
+              private var process: Process?
+              private var pipe: Pipe?
+              private var pending = Data()
+              private var generation = UUID()
+              private var retry: Date = .distantPast
+              private var started: Date = .distantPast
+              private var timer: Timer?
+              private var running = false
+              init() {
+                  let i = UserDefaults.standard.integer(forKey: "interval")
+                  interval = [1,2,5,10].contains(i) ? i : 2
+                  let m = UserDefaults.standard.object(forKey: "mode") as? Int ?? 3
+                  mode = (0...3).contains(m) ? m : 3
+                  loginEnabled = SMAppService.mainApp.status == .enabled
+              }
+              func begin() {
+                  running = true; startSampler()
+                  let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+                  timer = t; RunLoop.main.add(t, forMode: .common)
+              }
+              func end() { running = false; timer?.invalidate(); timer = nil; stopSampler() }
+              private func stopSampler() {
+                  generation = UUID()
+                  pipe?.fileHandleForReading.readabilityHandler = nil
+                  if let p = process, p.isRunning { p.terminate() }
+                  process = nil; pipe = nil; pending = Data()
+              }
+              func restart() { stopSampler(); latest = nil; message = "正在重新取樣…"; if running { startSampler() } }
+              func setInterval(_ n: Int) {
+                  guard [1,2,5,10].contains(n), n != interval else { return }
+                  interval = n; UserDefaults.standard.set(n, forKey: "interval"); restart()
+              }
+              func setMode(_ n: Int) { guard (0...3).contains(n) else { return }; mode = n; UserDefaults.standard.set(n, forKey: "mode") }
+              func cycleMode() { setMode((mode + 1) % 4) }
+              func clearHistory() { history = []; notice = "已清除歷史資料" }
+              func setLogin(_ value: Bool) {
+                  do {
+                      if value { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                      loginEnabled = SMAppService.mainApp.status == .enabled
+                      notice = SMAppService.mainApp.status == .requiresApproval ? "請到系統設定的登入項目核准 WattBar。" : ""
+                  } catch { notice = "登入項目：\(error.localizedDescription)"; loginEnabled = SMAppService.mainApp.status == .enabled }
+              }
+              func copyJSON() {
+                  guard let latest = latest else { return }
+                  NSPasteboard.general.clearContents(); NSPasteboard.general.setString(latest.raw, forType: .string); notice = "已複製目前的 JSON 數據"
+              }
+              private func startSampler() {
+                  guard running, process == nil else { return }
+                  guard let exe = Bundle.main.url(forResource: "macmon", withExtension: nil, subdirectory: "bin") else {
+                      message = "缺少內建 macmon"; retry = Date().addingTimeInterval(30); return
+                  }
+                  let p = Process(), out = Pipe(), id = UUID()
+                  generation = id; pending = Data(); started = Date()
+                  p.executableURL = exe; p.arguments = ["pipe", "-i", String(interval * 1000)]
+                  p.standardOutput = out; p.standardError = FileHandle.nullDevice
+                  out.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                      let chunk = handle.availableData
+                      if chunk.isEmpty { handle.readabilityHandler = nil; return }
+                      DispatchQueue.main.async { [weak self] in
+                          guard let self = self, self.generation == id else { return }; self.consume(chunk)
+                      }
+                  }
+                  p.terminationHandler = { [weak self] proc in
+                      DispatchQueue.main.async { [weak self] in
+                          guard let self = self, self.generation == id else { return }
+                          self.stopSampler(); self.latest = nil
+                          self.message = "取樣程序已停止（\(proc.terminationStatus)），將自動重試"
+                          self.retry = Date().addingTimeInterval(5)
+                      }
+                  }
+                  process = p; pipe = out
+                  do { try p.run() } catch {
+                      stopSampler(); message = "無法啟動取樣：\(error.localizedDescription)"; retry = Date().addingTimeInterval(10)
+                  }
+              }
+              private func consume(_ chunk: Data) {
+                  pending.append(chunk)
+                  while let newline = pending.firstIndex(of: 10) {
+                      let line = Data(pending[..<newline]); pending.removeSubrange(...newline)
+                      if let sample = Sample(line: line) {
+                          latest = sample; message = "即時監控中"
+                          let cutoff = sample.date.addingTimeInterval(-300)
+                          history = Array((history + [sample]).filter { $0.date >= cutoff }.suffix(310))
+                      }
+                  }
+                  if pending.count > 2_000_000 { pending = Data(); message = "取樣格式異常" }
+              }
+              private func tick() {
+                  guard running else { return }
+                  if process == nil { if Date() >= retry { startSampler() }; return }
+                  let last = latest?.date ?? started
+                  if Date().timeIntervalSince(last) > Double(max(20, interval * 4)) {
+                      stopSampler(); latest = nil; message = "感測器逾時，重新連線中…"; retry = Date().addingTimeInterval(3)
+                  }
+              }
+              var powerLabel: String { latest?.systemPower.map { Sample.fmt($0, " W") } ?? "— W" }
+              var temperatureLabel: String { latest?.cpuTemp.map { Sample.fmt($0, "°", 0) } ?? "—°" }
+              var title: String {
+                  switch mode { case 1: return powerLabel; case 2: return temperatureLabel; default: return "\(powerLabel)  \(temperatureLabel)" }
+              }
+              func openTerminal() {
+                  if !NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")) { notice = "無法開啟終端機" }
+              }
+              func openActivityMonitor() {
+                  if !NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")) { notice = "無法開啟活動監視器" }
+              }
+          }
+          
+          struct Sparkline: View {
+              let samples: [Sample]
+              let value: (Sample) -> Double?
+              let color: Color
+              var body: some View {
+                  GeometryReader { g in
+                      let valid = samples.compactMap(value)
+                      let top = max(1, (valid.max() ?? 0) * 1.10)
+                      let bottom = min(0, valid.min() ?? 0)
+                      let now = samples.last?.date ?? Date()
+                      Path { path in
+                          var pen = false
+                          var last: Date?
+                          for s in samples {
+                              guard let v = value(s) else { pen = false; last = nil; continue }
+                              if let previous = last, s.date.timeIntervalSince(previous) > 22 { pen = false }
+                              let x = max(0, min(1, 1 + s.date.timeIntervalSince(now) / 300)) * g.size.width
+                              let y = (1 - (v - bottom) / (top - bottom)) * g.size.height
+                              let pt = CGPoint(x: x, y: y)
+                              if pen { path.addLine(to: pt) } else { path.move(to: pt); pen = true }
+                              last = s.date
+                          }
+                      }.stroke(color, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                  }.frame(height: 48).padding(4).background(color.opacity(0.07)).cornerRadius(6)
+              }
+          }
+          struct DetailView: View {
+              @ObservedObject var m: Monitor
+              let close: () -> Void
+              var s: Sample? { m.latest }
+              func watts(_ key: String) -> String { Sample.fmt(s?.n(key), " W") }
+              func rate(_ key: String) -> String { Sample.bytes(s?.n(key), rate: true) }
+              func percent(_ key: String) -> String { Sample.fmt(s?.n(key).map { $0 * 100 }, "%", 0) }
+              func mem(_ key: String) -> String { Sample.bytes(s?.nested("memory", key)) }
+              func line(_ name: String, _ value: String) -> some View {
+                  HStack { Text(name).foregroundColor(.secondary); Spacer(minLength: 8); Text(value).monospacedDigit() }.font(.system(size: 12))
+              }
+              func section(_ name: String) -> some View { Text(name).font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary).padding(.top, 4) }
+              func tile(_ title: String, _ value: String, _ color: Color) -> some View {
+                  VStack(alignment: .leading, spacing: 4) { Text(title).font(.caption).foregroundColor(.secondary); Text(value).font(.system(size: 23, weight: .semibold, design: .rounded)).monospacedDigit().foregroundColor(color) }.frame(maxWidth: .infinity, alignment: .leading).padding(9).background(color.opacity(0.08)).cornerRadius(9)
+              }
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 8) {
+                      HStack { Image(systemName: "bolt.heart"); Text("WattBar").font(.headline); Spacer(); Text("v1.1").font(.caption).foregroundColor(.secondary); Button { close() } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("關閉") }
+                      Text(m.message).font(.caption).foregroundColor(.secondary)
+                      HStack(spacing: 8) { tile("整機感測功耗", Sample.fmt(s?.systemPower, " W"), .blue); tile("CPU 平均溫度", Sample.fmt(s?.cpuTemp, " °C", 0), .orange) }
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 6) {
+                              section("功耗 · 最近 5 分鐘")
+                              Sparkline(samples: m.history, value: { $0.systemPower }, color: .blue)
+                              let ps = m.history.compactMap { $0.systemPower }
+                              line("取樣平均 / 峰值", ps.isEmpty ? "—" : "\(Sample.fmt(ps.reduce(0,+) / Double(ps.count), " W")) / \(Sample.fmt(ps.max(), " W"))")
+                              line("CPU / GPU", "\(watts("cpu_power")) / \(watts("gpu_power"))")
+                              line("ANE / DRAM", "\(watts("ane_power")) / \(watts("ram_power"))")
+                              line("晶片總功耗", Sample.fmt(s?.chipPower, " W"))
+                              line("電源輸入（若支援）", watts("dc_in_power"))
+                              Divider(); section("溫度與散熱")
+                              Sparkline(samples: m.history, value: { $0.cpuTemp }, color: .orange)
+                              line("CPU / GPU 平均", "\(Sample.fmt(s?.cpuTemp, " °C", 1)) / \(Sample.fmt(s?.gpuTemp, " °C", 1))")
+                              if let fans = s?.fanList, !fans.isEmpty {
+                                  ForEach(fans.indices, id: \.self) { i in line("風扇 \(i + 1)", Sample.fmt(Sample.number(fans[i]["rpm"]), " RPM", 0)) }
+                              } else { line("風扇", "—") }
+                              Divider(); section("處理器")
+                              line("CPU / GPU 活躍率", "\(percent("cpu_active_ratio")) / \(percent("gpu_active_ratio"))")
+                              if let tiers = s?.tiers, !tiers.isEmpty {
+                                  ForEach(tiers.indices, id: \.self) { i in
+                                      let t = tiers[i]
+                                      line("\(t["label"] as? String ?? "CPU") Core", "\(Sample.fmt(Sample.number(t["freq_mhz"]), " MHz", 0)) · \(Sample.fmt(Sample.number(t["active_ratio"]).map { $0 * 100 }, "%", 0))")
+                                  }
+                              } else { line("E / P Core", "\(Sample.fmt(s?.n("ecpu_freq_mhz"), " MHz", 0)) / \(Sample.fmt(s?.n("pcpu_freq_mhz"), " MHz", 0))") }
+                              line("GPU 頻率", Sample.fmt(s?.n("gpu_freq_mhz"), " MHz", 0))
+                              Divider(); section("記憶體")
+                              line("RAM 使用 / 總量", "\(mem("ram_usage")) / \(mem("ram_total"))")
+                              if let used = s?.nested("memory", "ram_usage"), let total = s?.nested("memory", "ram_total"), total > 0 { ProgressView(value: min(1, max(0, used / total))).tint(.blue) }
+                              line("Swap 使用 / 總量", "\(mem("swap_usage")) / \(mem("swap_total"))")
+                              line("記憶體壓力", Sample.fmt(s?.nested("memory", "pressure_percent"), "%", 0))
+                              Divider(); section("網路與磁碟")
+                              line("下載 / 上傳", "\(rate("net_in")) / \(rate("net_out"))")
+                              line("讀取 / 寫入", "\(rate("disk_read")) / \(rate("disk_write"))")
+                              Divider(); section("設定")
+                              Picker("工具列", selection: Binding(get: { m.mode }, set: { m.setMode($0) })) { Text("上下雙行").tag(3); Text("左右並排").tag(0); Text("只顯示瓦數").tag(1); Text("只顯示溫度").tag(2) }.font(.caption)
+                              Picker("更新間隔", selection: Binding(get: { m.interval }, set: { m.setInterval($0) })) { ForEach([1,2,5,10], id: \.self) { Text("\($0) 秒").tag($0) } }.font(.caption)
+                              Toggle("登入時啟動", isOn: Binding(get: { m.loginEnabled }, set: { m.setLogin($0) })).font(.caption)
+                              Text(m.hotkeyMessage).font(.caption).foregroundColor(.secondary)
+                              Button("清除歷史") { m.clearHistory() }.controlSize(.small)
+                              if !m.notice.isEmpty { Text(m.notice).font(.caption).foregroundColor(.secondary) }
+                              Text("— 代表無資料。功耗為 macmon 系統感測值，非插座實測；外接螢幕另計。").font(.caption2).foregroundColor(.secondary)
+                          }.padding(.trailing, 5)
+                      }.frame(height: 450)
+                      Divider()
+                      // Always-visible command bar, outside the scroll view.
+                      HStack(spacing: 6) {
+                          Button { m.openTerminal() } label: { Label("終端機", systemImage: "terminal") }.help("⌘T 開啟終端機")
+                          Button { m.openActivityMonitor() } label: { Label("活動監視器", systemImage: "waveform.path.ecg") }.help("⌘A 開啟活動監視器")
+                          Spacer(minLength: 0)
+                          Menu {
+                              Button("重新取樣  ⌘R") { m.restart() }
+                              Button("複製 JSON  ⌘C") { m.copyJSON() }.disabled(s == nil)
+                              Button("切換工具列  ⌘P") { m.cycleMode() }
+                              Button("清除歷史") { m.clearHistory() }
+                              Divider()
+                              Button("關閉面板  ⌘W") { close() }
+                              Button("結束 WattBar  ⌘Q") { NSApp.terminate(nil) }
+                          } label: { Label("Cmd", systemImage: "command") }.help("快捷操作與鍵盤指令")
+                          .fixedSize()
+                      }.controlSize(.small).font(.system(size: 11))
+                      HStack { Text("⌘T 終端機 · ⌘A 活動監視器 · ⌘R 更新").font(.caption2).foregroundColor(.secondary); Spacer(minLength: 0) }
+                  }.padding(12).frame(width: 360)
+              }
+          }
+          
+          final class Delegate: NSObject, NSApplicationDelegate {
+              let m = Monitor()
+              private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+              private let pop = NSPopover()
+              private var change: AnyCancellable?
+              private var hotkeys: [EventHotKeyRef] = []
+              private var handler: EventHandlerRef?
+              private var localKeys: Any?
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  if let b = item.button { b.target = self; b.action = #selector(toggle); b.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium) }; updateStatusItem()
+                  pop.behavior = .transient
+                  pop.contentSize = NSSize(width: 360, height: 650)
+                  pop.contentViewController = NSHostingController(rootView: DetailView(m: m, close: { [weak self] in self?.pop.performClose(nil) }))
+                  change = m.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { [weak self] in guard let self = self else { return }; self.updateStatusItem() } }
+                  registerKeys()
+                  localKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                      guard let self = self, self.pop.isShown,
+                            event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else { return event }
+                      switch event.charactersIgnoringModifiers?.lowercased() {
+                      case "t": self.m.openTerminal()
+                      case "a": self.m.openActivityMonitor()
+                      case "r": self.m.restart()
+                      case "c": self.m.copyJSON()
+                      case "p": self.m.cycleMode()
+                      case "w": self.pop.performClose(nil)
+                      case "q": NSApp.terminate(nil)
+                      default: return event
+                      }
+                      return nil
+                  }
+                  m.begin()
+              }
+              private func updateStatusItem() {
+                  guard let b = item.button else { return }
+                  let description = "WattBar · \(m.powerLabel) · \(m.temperatureLabel) · CPU 平均溫度"
+                  b.toolTip = description
+                  b.setAccessibilityLabel(description)
+                  if m.mode != 3 {
+                      b.image = nil; b.imagePosition = .noImage; b.title = m.title
+                      return
+                  }
+                  // Draw two centered text rows in a monochrome template image. AppKit
+                  // handles light/dark menu bars and highlight colors; no custom overlay.
+                  let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+                  let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+                  let rows = [m.powerLabel, m.temperatureLabel].map { NSAttributedString(string: $0, attributes: attrs) }
+                  let width = max(39.0, ceil(rows.map { $0.size().width }.max() ?? 0) + 4)
+                  let height: CGFloat = min(22, max(18, NSStatusBar.system.thickness - 2))
+                  let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+                      for (i, row) in rows.enumerated() {
+                          let size = row.size()
+                          let centerY = rect.height * (i == 0 ? 0.75 : 0.25)
+                          row.draw(at: NSPoint(x: (rect.width - size.width) / 2, y: centerY - size.height / 2))
+                      }
+                      return true
+                  }
+                  image.isTemplate = true
+                  b.title = ""; b.imagePosition = .imageOnly; b.image = image
+              }
+              @objc func toggle() {
+                  if pop.isShown { pop.performClose(nil); return }
+                  guard let b = item.button else { return }
+                  pop.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+                  NSApp.activate(ignoringOtherApps: true); pop.contentViewController?.view.window?.makeKey()
+              }
+              func handleKey(_ id: UInt32) { if id == 1 { toggle() }; if id == 2 { m.cycleMode() } }
+              private func registerKeys() {
+                  var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+                  let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, ctx in
+                      guard let event = event, let ctx = ctx else { return OSStatus(eventNotHandledErr) }
+                      var key = EventHotKeyID()
+                      let result = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &key)
+                      guard result == noErr, key.signature == OSType(0x57415454) else { return OSStatus(eventNotHandledErr) }
+                      let d = Unmanaged<Delegate>.fromOpaque(ctx).takeUnretainedValue(); let id = key.id
+                      DispatchQueue.main.async { d.handleKey(id) }; return noErr
+                  }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
+                  guard status == noErr else { m.hotkeyMessage = "快捷鍵註冊失敗（\(status)）"; return }
+                  var failed: [String] = []
+                  for (code, id, name) in [(UInt32(kVK_ANSI_M), UInt32(1), "⌃⌘M"), (UInt32(kVK_ANSI_P), UInt32(2), "⌃⌘P")] {
+                      var ref: EventHotKeyRef?
+                      let result = RegisterEventHotKey(code, UInt32(controlKey | cmdKey), EventHotKeyID(signature: OSType(0x57415454), id: id), GetApplicationEventTarget(), 0, &ref)
+                      if result == noErr, let ref = ref { hotkeys.append(ref) } else { failed.append(name) }
+                  }
+                  if !failed.isEmpty { m.hotkeyMessage = "快捷鍵未註冊：\(failed.joined(separator: ", "))（可能已被占用）" }
+              }
+              func applicationWillTerminate(_ notification: Notification) {
+                  m.end(); if let localKeys = localKeys { NSEvent.removeMonitor(localKeys) }; for ref in hotkeys { UnregisterEventHotKey(ref) }; if let handler = handler { RemoveEventHandler(handler) }
+              }
+          }
+          let app = NSApplication.shared
+          let delegate = Delegate()
+          app.setActivationPolicy(.accessory)
+          app.delegate = delegate
+          app.run()
+          WATTBAR_FILE_1_END
+          cat > 'Info.plist' <<'WATTBAR_FILE_2_END'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleName</key><string>WattBar</string>
+          <key>CFBundleDisplayName</key><string>WattBar</string>
+          <key>CFBundleIdentifier</key><string>local.wattbar.monitor</string>
+          <key>CFBundleExecutable</key><string>WattBar</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>1.1.0</string>
+          <key>CFBundleVersion</key><string>2</string>
+          <key>LSMinimumSystemVersion</key><string>13.0</string>
+          <key>LSUIElement</key><true/>
+          <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          WATTBAR_FILE_2_END
+          cat > 'build.sh' <<'WATTBAR_FILE_3_END'
+          #!/bin/bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          export MACOSX_DEPLOYMENT_TARGET=13.0
+          VERSION=1.1.0
+          TAG=v0.12.2
+          WORK="$PWD/.build"
+          APP="$WORK/stage/WattBar.app"
+          mkdir -p "$WORK" "$PWD/dist"
+          if [ ! -d "$WORK/macmon/.git" ]; then
+            git clone --depth 1 --branch "$TAG" https://github.com/vladkens/macmon.git "$WORK/macmon"
+          fi
+          # Reuse one pinned release, no Homebrew dependency for the end user.
+          rustup update stable --no-self-update
+          rustup target add aarch64-apple-darwin --toolchain stable
+          (cd "$WORK/macmon" && cargo +stable build --locked --release --target aarch64-apple-darwin --bin macmon)
+          rm -rf "$WORK/stage"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
+          cp "$WORK/macmon/target/aarch64-apple-darwin/release/macmon" "$APP/Contents/Resources/bin/macmon"
+          license=$(find "$WORK/macmon" -maxdepth 1 -iname 'license*' -type f | head -n 1)
+          test -n "$license"
+          cp "$license" "$APP/Contents/Resources/macmon-LICENSE.txt"
+          cp Info.plist "$APP/Contents/Info.plist"
+          xcrun swiftc -swift-version 5 -O -target arm64-apple-macos13.0 \
+            Metrics.swift main.swift -framework AppKit -framework SwiftUI -framework Carbon -framework ServiceManagement -o "$APP/Contents/MacOS/WattBar"
+          plutil -lint "$APP/Contents/Info.plist"
+          lipo "$APP/Contents/MacOS/WattBar" -verify_arch arm64
+          lipo "$APP/Contents/Resources/bin/macmon" -verify_arch arm64
+          codesign --force --sign - "$APP/Contents/Resources/bin/macmon"
+          codesign --force --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          ln -s /Applications "$WORK/stage/Applications"
+          cp README.md "$WORK/stage/README.md"
+          hdiutil create -ov -format UDZO -volname "WattBar $VERSION" -srcfolder "$WORK/stage" "$PWD/dist/WattBar-v$VERSION-arm64.dmg"
+          shasum -a 256 "$PWD/dist/WattBar-v$VERSION-arm64.dmg" > "$PWD/dist/SHA256.txt"
+          WATTBAR_FILE_3_END
+          cat > 'README.md' <<'WATTBAR_FILE_4_END'
+          # WattBar v1.1
+          Apple Silicon (M1–M 系列), macOS 13+. Designed for Mac mini M4.
+          
+          - Native Swift/AppKit/SwiftUI menu bar application. No Dock icon, no driver, no sudo, no telemetry service.
+          - Bundled macmon v0.12.2 (MIT): https://github.com/vladkens/macmon/tree/v0.12.2 ; license included in app.
+          - Default sampling 2 seconds; 1/2/5/10 selectable. Single long-running `macmon pipe` child, stopped on normal application exit.
+          - Menu bar: system sensor power + average CPU temperature; four modes: stacked (power above CPU temperature, fresh-install default), side-by-side, power-only, or temperature-only. Existing display preferences are preserved.
+          - Click to view live readings and rolling 5-minute histories, memory, fan, CPU/GPU, network/disk. Missing fields show —. Zero system power is treated as unavailable, not replaced by chip power. CPU/GPU/ANE zero may mean an unsupported counter.
+          - System power is the reading reported by macmon (`sys_power`), not a wall-plug wattmeter measurement. External displays and AC conversion loss are not reliably included. Sensor support depends on hardware/OS.
+          - Global shortcuts Control+Command+M (toggle panel), Control+Command+P (cycle menu display). No Accessibility privilege required; registration can fail if another app already owns them.
+          - Always-visible bottom command bar: Terminal, Activity Monitor, and Cmd menu. Panel-focused shortcuts: Command+T/A/R/C/P/W/Q (Terminal, Activity Monitor, refresh, copy JSON, cycle display, close panel, quit). Commands do not capture keys in other apps.
+          - Login launch is opt-in. No user-level data uploaded. History is kept in memory only.
+          
+          ## Build in GitHub
+          Create a separate repository, or add `.github/workflows/wattbar.yml` to an existing repository. Paste the complete provided standalone workflow. Commit, Actions → Build WattBar DMG → Run workflow. Default macos-15-intel cross-compiles arm64, with optional macos-15. Download WattBar-v1.1.0-arm64 from Artifacts.
+          
+          ## Install
+          Open DMG; drag WattBar into Applications; launch it. This build is ad-hoc signed, not Apple-notarized. If Gatekeeper blocks it, use System Settings > Privacy & Security > Open Anyway for this app only after verifying source/build. Do not disable system-wide protections. No audio driver is modified.
+          
+          ## Build locally (optional)
+          Requires macOS, Xcode command line tools, Rust/rustup, Git. Run `bash build.sh`. Output under `dist`.
+          
+          ## Limitations
+          The source is prepared for macOS; the UI and full build have not been tested on a physical Mac. GitHub runners do not provide real Apple Silicon sensor readings in a VM. macmon uses undocumented macOS sensor interfaces, which may change.
+          WATTBAR_FILE_4_END
+          bash build.sh
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: WattBar-v1.1.0-arm64
+          path: wattbar-source/dist/
+          if-no-files-found: error
