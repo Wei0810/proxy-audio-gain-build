@@ -1,0 +1,305 @@
+name: Build Proxy Audio Device Gain DMG
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Fetch upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch master https://github.com/briankendall/proxy-audio-device.git upstream
+          git -C upstream rev-parse HEAD | tee upstream-commit.txt
+          xcodebuild -version
+      - name: Apply gain patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > gain_patch.py <<'PY_PATCH'
+          #!/usr/bin/env python3
+          """Add a persistent 0..12 dB output gain setting to upstream Proxy Audio Device.
+          Run in a clean checkout of briankendall/proxy-audio-device (master).
+          This script patches source only. It does not install a driver or use sudo.
+          """
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1] if len(sys.argv) > 1 else '.')
+          paths = [root / p for p in (
+              'proxyAudioDevice/ProxyAudioDevice.h',
+              'proxyAudioDevice/ProxyAudioDevice.cpp',
+              'ProxyAudioDeviceSettings/WindowDelegate.mm',
+          )]
+
+          def replace_once(src, old, new, desc):
+              count = src.count(old)
+              if count != 1:
+                  raise ValueError(f'{desc}: expected 1 matching anchor, got {count}; no source written')
+              return src.replace(old, new, 1)
+
+          def patch(h, c, ui):
+              def r(s, a, b, label): return replace_once(s, a, b, label)
+              h = r(h, '        deviceHideWhenUnavailable\n    };',
+                    '        deviceHideWhenUnavailable,\n        outputGainDb\n    };', 'configuration enum')
+              h = r(h, '    const Float32 kVolume_MinDB',
+                    '    std::atomic<SInt32> outputGainDb{0};\n    const Float32 kVolume_MinDB', 'gain state')
+              c = r(c, '#include <algorithm>', '#include <algorithm>\n#include <cmath>', 'math include')
+              c = r(c, '    outputDeviceHideWhenUnavailable = retrieveOutputDeviceHideWhenUnavailableFromStorage();',
+                    '''    outputDeviceHideWhenUnavailable = retrieveOutputDeviceHideWhenUnavailableFromStorage();
+              {
+                  CFPropertyListRef savedGain = nullptr;
+                  gPlugIn_Host->CopyFromStorage(gPlugIn_Host, CFSTR("outputGainDb"), &savedGain);
+                  SInt32 db = 0;
+                  if (savedGain) {
+                      if (CFGetTypeID(savedGain) == CFNumberGetTypeID()) {
+                          CFNumberGetValue((CFNumberRef)savedGain, kCFNumberSInt32Type, &db);
+                      }
+                      CFRelease(savedGain);
+                  }
+                  outputGainDb.store(std::max<SInt32>(0, std::min<SInt32>(12, db)), std::memory_order_relaxed);
+              }''', 'restore persisted gain')
+              c = r(c, '        action = ConfigType::deviceHideWhenUnavailable;',
+                    '''        action = ConfigType::deviceHideWhenUnavailable;
+              } else if (CFStringCompare(actionString, CFSTR("outputGainDb"), 0) == kCFCompareEqualTo) {
+                  action = ConfigType::outputGainDb;''', 'parse gain command')
+              c = r(c, '        case ConfigType::deviceHideWhenUnavailable:\n            // Configurator',
+                    '''        case ConfigType::outputGainDb: {
+                      SInt32 db = std::max<SInt32>(0, std::min<SInt32>(12, CFStringGetIntValue(value)));
+                      outputGainDb.store(db, std::memory_order_relaxed);
+                      CFNumberRef stored = CFNumberCreate(nullptr, kCFNumberSInt32Type, &db);
+                      if (stored) {
+                          if (gPlugIn_Host) {
+                              gPlugIn_Host->WriteToStorage(gPlugIn_Host, CFSTR("outputGainDb"), stored);
+                          }
+                          CFRelease(stored);
+                      }
+                      break;
+                  }
+                  case ConfigType::deviceHideWhenUnavailable:
+                      // Configurator''', 'save gain command')
+              c = r(c, '        case ConfigType::deviceHideWhenUnavailable:\n            return CFStringCreateWithFormat',
+                    '''        case ConfigType::outputGainDb:
+                      return CFStringCreateWithFormat(nullptr, nullptr, CFSTR("%d"),
+                                                      (int)outputGainDb.load(std::memory_order_relaxed));
+                  case ConfigType::deviceHideWhenUnavailable:
+                      return CFStringCreateWithFormat''', 'read gain command')
+              c = r(c, '    calculateVolumeFactors(currentVolumeL, currentVolumeR, currentMute, volumeFactorL, volumeFactorR);',
+                    '''    calculateVolumeFactors(currentVolumeL, currentVolumeR, currentMute, volumeFactorL, volumeFactorR);
+              const SInt32 boostDb = outputGainDb.load(std::memory_order_relaxed);
+              const Float32 boost = std::pow(10.0f, boostDb / 20.0f);
+              volumeFactorL *= boost;
+              volumeFactorR *= boost;''', 'audio gain stage')
+              c = r(c, '                *out += (*in * ((channelIndex == 0) ? volumeFactorL : volumeFactorR));',
+                    '''                Float32 sample = *in * ((channelIndex == 0) ? volumeFactorL : volumeFactorR);
+                          // Bound the boosted proxy contribution to the nominal PCM range.
+                          // This is hard clipping, not a transparent limiter.
+                          if (boostDb > 0) {
+                              sample = std::isfinite(sample) ? std::max(-1.0f, std::min(1.0f, sample)) : 0.0f;
+                          }
+                          *out += sample;''', 'bound boosted samples')
+              ui = r(ui, '#include <vector>', '#include <vector>\n#include <unistd.h>', 'getpid declaration')
+              ui = r(ui, '    [self keepTryingToInitializeUntilSuccess];',
+                     '''    [self keepTryingToInitializeUntilSuccess];
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  NSMenu *appMenu = NSApp.mainMenu.numberOfItems > 0 ? [[NSApp.mainMenu itemAtIndex:0] submenu] : nil;
+                  if (appMenu && ![appMenu itemWithTag:76312]) {
+                      NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Output Gain… / 輸出增益"
+                                                                 action:@selector(showOutputGain:)
+                                                          keyEquivalent:@""];
+                      item.target = self;
+                      item.tag = 76312;
+                      [appMenu insertItem:item atIndex:MIN(1, appMenu.numberOfItems)];
+                  }
+              });''', 'add menu option')
+              methods = '''
+          - (void)showOutputGainError {
+              NSAlert *alert = [[NSAlert alloc] init];
+              alert.messageText = @"Unable to configure output gain";
+              alert.informativeText = @"Check that the modified driver is installed and Core Audio has been restarted.";
+              [alert runModal];
+          }
+          - (void)showOutputGain:(id)sender {
+              (void)sender;
+              AudioDeviceID box = AudioDevice::audioDeviceIDForBoxUID(CFSTR(kBox_UID));
+              if (box == kAudioObjectUnknown || !AudioDevice::setIdentifyValue(box, getpid()) ||
+                  !AudioDevice::setIdentifyValue(box, -((SInt32)ProxyAudioDevice::ConfigType::outputGainDb))) {
+                  [self showOutputGainError];
+                  return;
+              }
+              NSString *saved = (__bridge_transfer NSString *)AudioDevice::copyObjectName(box);
+              NSInteger current = [saved integerValue];
+              if (!saved || current < 0 || current > 12 ||
+                  ![saved isEqualToString:[NSString stringWithFormat:@"%ld", (long)current]]) {
+                  [self showOutputGainError];
+                  return;
+              }
+              NSAlert *alert = [[NSAlert alloc] init];
+              alert.messageText = @"Output Gain / 輸出增益";
+              alert.informativeText = @"0 dB = 原始音量。建議先降低系統音量，再從 +3 dB 開始。增益過高可能造成失真。";
+              NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 220, 30) pullsDown:NO];
+              for (NSInteger db = 0; db <= 12; db++) {
+                  [picker addItemWithTitle:db == 0 ? @"0 dB (Original)" : [NSString stringWithFormat:@"+%ld dB", (long)db]];
+              }
+              [picker selectItemAtIndex:current];
+              alert.accessoryView = picker;
+              [alert addButtonWithTitle:@"Apply / 套用"];
+              [alert addButtonWithTitle:@"Cancel / 取消"];
+              if ([alert runModal] != NSAlertFirstButtonReturn) return;
+              NSInteger selected = picker.indexOfSelectedItem;
+              if (selected < 0 || selected > 12) return;
+              if (!AudioDevice::setIdentifyValue(box, getpid())) {
+                  [self showOutputGainError];
+                  return;
+              }
+              NSString *command = [NSString stringWithFormat:@"outputGainDb=%ld", (long)selected];
+              CFStringRef value = (__bridge CFStringRef)command;
+              AudioObjectPropertyAddress addr = {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+                                                 kAudioObjectPropertyElementMaster};
+              OSStatus status = AudioObjectSetPropertyData(box, &addr, 0, NULL, sizeof(value), &value);
+              if (status != noErr ||
+                  !AudioDevice::setIdentifyValue(box, -((SInt32)ProxyAudioDevice::ConfigType::outputGainDb))) {
+                  [self showOutputGainError];
+                  return;
+              }
+              NSString *readback = (__bridge_transfer NSString *)AudioDevice::copyObjectName(box);
+              if (![readback isEqualToString:[NSString stringWithFormat:@"%ld", (long)selected]]) {
+                  [self showOutputGainError];
+              }
+          }
+          '''
+              ui = r(ui, '\n@end', '\n' + methods + '\n@end', 'gain dialog')
+              return h, c, ui
+
+          if __name__ == '__main__':
+              try:
+                  original = [p.read_text(encoding='utf-8') for p in paths]
+                  modified = patch(*original)
+                  for path, data in zip(paths, modified):
+                      path.write_text(data, encoding='utf-8')
+                  print('Patched three source files. Review git diff, then build both Xcode targets.')
+              except (OSError, ValueError) as e:
+                  sys.exit(str(e))
+          PY_PATCH
+          python3 gain_patch.py upstream
+          git -C upstream diff --check
+          git -C upstream diff --stat
+          git -C upstream diff > gain-source.patch
+      - name: Build Apple Silicon driver and settings app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          xcodebuild -project proxyAudioDevice.xcodeproj -target 'Proxy Audio Device Settings' -configuration Release -sdk macosx ARCHS=arm64 ONLY_ACTIVE_ARCH=NO SYMROOT="$PWD/build" CONFIGURATION_BUILD_DIR="$PWD/build/Release" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= build | tee ../xcode-build.log
+          test -d 'build/Release/ProxyAudioDevice.driver'
+          test -d 'build/Release/Proxy Audio Device Settings.app'
+          for bundle in 'build/Release/ProxyAudioDevice.driver' 'build/Release/Proxy Audio Device Settings.app'; do
+            exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist")
+            lipo -verify_arch arm64 "$bundle/Contents/MacOS/$exe"
+            codesign --force --sign - "$bundle"
+            codesign --verify --strict --verbose=2 "$bundle"
+          done
+      - name: Package installer and DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p payload/Library/Audio/Plug-Ins/HAL payload/Applications scripts dist dmg-content
+          ditto 'upstream/build/Release/ProxyAudioDevice.driver' 'payload/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver'
+          ditto 'upstream/build/Release/Proxy Audio Device Settings.app' 'payload/Applications/Proxy Audio Device Settings.app'
+          cat > scripts/preinstall <<'PREINSTALL'
+          #!/bin/bash
+          set -euo pipefail
+          # Package supports installation only on the active startup volume.
+          if [[ "${3:-/}" != / ]]; then
+            echo 'Install on the currently booted macOS volume only.' >&2
+            exit 1
+          fi
+          base='/Library/Application Support/Proxy Audio Device Gain Backups'
+          mkdir -p "$base"
+          backup="$(mktemp -d "$base/backup-XXXXXXXX")"
+          chmod 755 "$backup"
+          for item in '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver' '/Applications/Proxy Audio Device Settings.app'; do
+            if [[ -e "$item" ]]; then
+              /usr/bin/ditto "$item" "$backup/$(basename "$item")"
+            fi
+          done
+          printf '%s\n' "$backup" > "$base/latest.txt"
+          echo "Backup: $backup"
+          PREINSTALL
+          chmod 755 scripts/preinstall
+          pkgbuild --analyze --root payload components.plist
+          python3 - <<'PY_COMPONENTS'
+          import plistlib
+          from pathlib import Path
+          p = Path('components.plist')
+          entries = plistlib.loads(p.read_bytes())
+          for entry in entries:
+              entry['BundleIsRelocatable'] = False
+              entry['BundleIsVersionChecked'] = False
+              entry['BundleOverwriteAction'] = 'upgrade'
+          p.write_bytes(plistlib.dumps(entries))
+          PY_COMPONENTS
+          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-gain --version 1.0.0 --install-location / --ownership recommended dmg-content/ProxyAudioDeviceGain.pkg
+          cat > dmg-content/README.txt <<'README'
+          Proxy Audio Device Gain — 非官方修改版（Apple Silicon）
+
+          安裝：先關閉 Proxy Audio Device Settings、降低喇叭或耳機音量，將系統輸出切換到其他裝置。
+          雙擊 ProxyAudioDeviceGain.pkg，選目前開機的磁碟安裝，完成後重新啟動 Mac。
+          開啟 /Applications/Proxy Audio Device Settings.app，在頂部應用程式選單選擇 Output Gain… / 輸出增益。
+          選 0 至 +12 dB；先從 +2 或 +3 dB 開始。超出訊號餘裕可能削波失真。
+          若 macOS 阻擋未公證的 PKG，確認為你自己 GitHub Actions 建置的產物後，依系統設定 > 隱私權與安全性提供的選項處理。
+          無需停用 SIP 或全域 Gatekeeper。若系統仍不允許安裝，不要強行繞過。
+
+          還原：安裝前會備份舊 app 與 driver 到 /Library/Application Support/Proxy Audio Device Gain Backups/backup-XXXXXXXX。
+          latest.txt 記載本次備份位置。先將輸出切換到其他裝置、關閉設定程式，再依 RESTORE.txt 還原，或重新安裝官方版本。
+          官方下載：https://github.com/briankendall/proxy-audio-device/releases
+          README
+          cat > dmg-content/RESTORE.txt <<'RESTORE'
+          若要還原官方版本，優先從官方 Releases 重新安裝：
+          https://github.com/briankendall/proxy-audio-device/releases
+
+          如需使用此次安裝前的備份，先關閉設定程式並切換音訊輸出到其他裝置，
+          在終端機執行以下指令查看備份位置與內容：
+
+            backup="$(cat '/Library/Application Support/Proxy Audio Device Gain Backups/latest.txt')"
+            printf '%s\n' "$backup"
+            ls -la "$backup"
+
+          確認路徑正確、且備份內有兩個完整的舊 bundle，再執行：
+
+            if [[ -d "$backup/ProxyAudioDevice.driver" && -d "$backup/Proxy Audio Device Settings.app" ]]; then
+              sudo mv '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver' "$backup/modified-$(date +%s).driver" && \
+              sudo mv '/Applications/Proxy Audio Device Settings.app' "$backup/modified-$(date +%s).app" && \
+              sudo ditto "$backup/ProxyAudioDevice.driver" '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver' && \
+              sudo ditto "$backup/Proxy Audio Device Settings.app" '/Applications/Proxy Audio Device Settings.app' && \
+              sudo chown -R root:wheel '/Library/Audio/Plug-Ins/HAL/ProxyAudioDevice.driver'
+            fi
+
+          重新開機。若任一指令失敗，停止並重新安裝官方版本。
+          RESTORE
+          cp upstream-commit.txt gain-source.patch dmg-content/
+          cp upstream/LICENSE dmg-content/UPSTREAM-LICENSE.txt
+          hdiutil create -volname 'Proxy Audio Device Gain' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDeviceGain-arm64.dmg
+          hdiutil verify dist/ProxyAudioDeviceGain-arm64.dmg
+          cp dmg-content/ProxyAudioDeviceGain.pkg dist/
+          cp upstream-commit.txt gain-source.patch dist/
+          (cd dist && shasum -a 256 *.dmg *.pkg > SHA256SUMS.txt)
+      - name: Upload DMG and installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProxyAudioDeviceGain-arm64
+          path: dist/
+          if-no-files-found: error
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Build-diagnostics
+          path: |
+            xcode-build.log
+            gain-source.patch
+            upstream-commit.txt
+          if-no-files-found: ignore
