@@ -5,7 +5,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 25
     steps:
       - name: Fetch upstream source
@@ -95,12 +95,27 @@ jobs:
               volumeFactorR *= boost;''', 'audio gain stage')
               c = r(c, '                *out += (*in * ((channelIndex == 0) ? volumeFactorL : volumeFactorR));',
                     '''                Float32 sample = *in * ((channelIndex == 0) ? volumeFactorL : volumeFactorR);
-                          // Bound the boosted proxy contribution to the nominal PCM range.
-                          // This is hard clipping, not a transparent limiter.
+                          // Soft-knee waveshaping, only when positive gain is enabled.
+                          // This bounds the proxy contribution, not subsequent output mixing.
                           if (boostDb > 0) {
-                              sample = std::isfinite(sample) ? std::max(-1.0f, std::min(1.0f, sample)) : 0.0f;
+                              if (!std::isfinite(sample)) {
+                                  sample = 0.0f;
+                              } else {
+                                  const Float32 threshold = 0.8f;
+                                  const Float32 headroom = 1.0f - threshold;
+                                  const Float32 magnitude = std::abs(sample);
+                                  if (magnitude > threshold) {
+                                      sample = std::copysign(threshold + headroom *
+                                          std::tanh((magnitude - threshold) / headroom), sample);
+                                  }
+                              }
                           }
                           *out += sample;''', 'bound boosted samples')
+              for channel in ('L', 'R'):
+                  curve = f'volumeFactor{channel} = pow(10, (volume{channel} * (kVolume_MaxDB - kVolume_MinDB) + kVolume_MinDB) / 10);'
+                  c = r(c, curve, curve.replace('/ 10);', '/ 20.0);'), f'PCM amplitude curve {channel}')
+              # /20 makes the curve dB-correct, so widen the range to -50 dB to keep fine control at low volume.
+              h = r(h, 'const Float32 kVolume_MinDB = -25.0;', 'const Float32 kVolume_MinDB = -50.0;', 'volume range')
               ui = r(ui, '#include <vector>', '#include <vector>\n#include <unistd.h>', 'getpid declaration')
               ui = r(ui, '    [self keepTryingToInitializeUntilSuccess];',
                      '''    [self keepTryingToInitializeUntilSuccess];
@@ -108,7 +123,7 @@ jobs:
                   NSView *buffer = self.bufferSizeComboBox;
                   NSView *parent = buffer.window.contentView;
                   if (!parent || [parent viewWithTag:76312]) return;
-                  buffer.window.title = @"Proxy Audio Device Plus — V4.1";
+                  buffer.window.title = @"Proxy Audio Device Plus — V4.3";
                   NSRect field = [buffer convertRect:buffer.bounds toView:parent];
                   CGFloat x = NSMaxX(field) + 8.0;
                   CGFloat width = NSWidth(parent.bounds) - x - 8.0;
@@ -152,10 +167,10 @@ jobs:
               }
               NSAlert *alert = [[NSAlert alloc] init];
               alert.messageText = @"Output Gain / 輸出增益";
-              alert.informativeText = @"0 dB = 原始音量。建議先降低系統音量，再從 +3 dB 開始。增益過高可能造成失真。";
+              alert.informativeText = @"0 dB = 不額外放大（已修正音量曲線）。正增益自動啟用 0.8 軟削波。建議先降低系統音量，再從 +2 dB 開始。";
               NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 220, 30) pullsDown:NO];
               for (NSInteger db = 0; db <= 12; db++) {
-                  [picker addItemWithTitle:db == 0 ? @"0 dB (Original)" : [NSString stringWithFormat:@"+%ld dB", (long)db]];
+                  [picker addItemWithTitle:db == 0 ? @"0 dB (No boost)" : [NSString stringWithFormat:@"+%ld dB", (long)db]];
               }
               [picker selectItemAtIndex:current];
               alert.accessoryView = picker;
@@ -258,6 +273,57 @@ jobs:
           for path in ('proxyAudioDevice/Info.plist', 'proxyAudioDevice/ProxyAudioDevice.cpp', 'proxyAudioDevice/ProxyAudioDevice.h'):
               p = root / path
               p.write_text(p.read_text().replace('ProxyAudio_Create', 'ProxyAudioPlus_Create'))
+          # Repair upstream HAL UID queries, and use exact UID enumeration if the
+          # system translation does not return the expected box.
+          p = root / 'proxyAudioDevice/ProxyAudioDevice.cpp'
+          s = p.read_text()
+          s, n = re.subn(r'inQualifierDataSize\s*==\s*sizeof\(CFStringRef\)', 'inQualifierDataSize != sizeof(CFStringRef)', s)
+          assert n == 2, f'UID qualifier checks: {n}'
+          s = one(s, '*((CFStringRef *)outData) = CFSTR(kBox_UID);\n            break;', '*((CFStringRef *)outData) = CFSTR(kBox_UID);\n            *outDataSize = sizeof(CFStringRef);\n            break;')
+          p.write_text(s)
+          p = root / 'shared/AudioDevice.cpp'
+          s = p.read_text()
+          old = 'AudioDeviceID AudioDevice::audioDeviceIDForBoxUID(CFStringRef uid) {\n    return audioDeviceIDForUID(uid, kAudioHardwarePropertyTranslateUIDToBox);\n}'
+          new = r'''AudioDeviceID AudioDevice::audioDeviceIDForBoxUID(CFStringRef uid) {
+              if (!uid) return kAudioObjectUnknown;
+              auto matches = [uid](AudioObjectID box) -> bool {
+                  if (box == kAudioObjectUnknown) return false;
+                  AudioObjectPropertyAddress a = {kAudioBoxPropertyBoxUID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMaster};
+                  CFStringRef actual = nullptr;
+                  UInt32 size = sizeof(actual);
+                  OSStatus e = AudioObjectGetPropertyData(box, &a, 0, nullptr, &size, &actual);
+                  if (e != noErr || !actual) return false;
+                  bool same = CFEqual(actual, uid);
+                  CFRelease(actual);
+                  return same;
+              };
+              auto list = [](AudioObjectID object, AudioObjectPropertySelector selector) -> std::vector<AudioObjectID> {
+                  AudioObjectPropertyAddress a = {selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMaster};
+                  UInt32 size = 0;
+                  if (AudioObjectGetPropertyDataSize(object, &a, 0, nullptr, &size) != noErr || !size || size % sizeof(AudioObjectID)) return {};
+                  std::vector<AudioObjectID> ids(size / sizeof(AudioObjectID));
+                  if (AudioObjectGetPropertyData(object, &a, 0, nullptr, &size, ids.data()) != noErr || size % sizeof(AudioObjectID) || size / sizeof(AudioObjectID) > ids.size()) return {};
+                  ids.resize(size / sizeof(AudioObjectID));
+                  return ids;
+              };
+              AudioDeviceID translated = audioDeviceIDForUID(uid, kAudioHardwarePropertyTranslateUIDToBox);
+              if (matches(translated)) return translated;
+              for (auto box : list(kAudioObjectSystemObject, kAudioHardwarePropertyBoxList)) {
+                  if (matches(box)) return box;
+              }
+              for (auto plugin : list(kAudioObjectSystemObject, kAudioHardwarePropertyPlugInList)) {
+                  for (auto box : list(plugin, kAudioPlugInPropertyBoxList)) {
+                      if (matches(box)) return box;
+                  }
+              }
+              return kAudioObjectUnknown;
+          }'''
+          s = one(s, old, new)
+          p.write_text(s)
+          # Never return an uninitialized object ID after a failed translation.
+          s = p.read_text()
+          s = one(s, 'AudioObjectID result;\n    UInt32 resultSize = sizeof(result);', 'AudioObjectID result = kAudioObjectUnknown;\n    UInt32 resultSize = sizeof(result);')
+          p.write_text(s)
           PY_ISOLATE
           git -C upstream diff --check
           git -C upstream diff > gain-source.patch
@@ -315,19 +381,21 @@ jobs:
               entry['BundleOverwriteAction'] = 'upgrade'
           p.write_bytes(plistlib.dumps(entries))
           PY_COMPONENTS
-          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-plus --version 4.1.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevicePlus-V4.1.pkg
-          pkgutil --payload-files dmg-content/ProxyAudioDevicePlus-V4.1.pkg | tee payload-files.txt
+          pkgbuild --root payload --component-plist components.plist --scripts scripts --identifier net.local.proxy-audio-device-plus --version 4.3.0 --install-location / --ownership recommended dmg-content/ProxyAudioDevicePlus-V4.3.pkg
+          pkgutil --payload-files dmg-content/ProxyAudioDevicePlus-V4.3.pkg | tee payload-files.txt
           cat > dmg-content/README.txt <<'README'
-          Proxy Audio Device Plus V4.1 — 非官方修改版（Apple Silicon）
+          Proxy Audio Device Plus V4.3 — 非官方修改版（Apple Silicon）
 
           此版安裝獨立的 Plus app 和 HAL driver，不取代既有 Proxy Audio Device。
           安裝前請停止播放並切換輸出至 Mac 內建揚聲器，安裝後重開機。
-          開啟 /Applications/Proxy Audio Device Plus.app，視窗標題應有 Plus — V4.1。
+          開啟 /Applications/Proxy Audio Device Plus.app，視窗標題應有 Plus — V4.3。
           選擇實體輸出 BenQ EX2710U；在 Buffer size 右側按 Output Gain…。
           將系統輸出切換到 Proxy Audio Device Plus，先降低音量，再從 +2 或 +3 dB 開始。
           不要把任一 Proxy 的輸出設為另一個 Proxy，以免迴路或重複音訊處理。
           比較時只使用一個 Proxy 作為系統輸出，另一個可設成 When proxied device is active。
-          正增益可能造成削波失真。此安裝包未經 Apple 公證。
+          已將 PCM 音量曲線由 /10 修正為 /20，並把音量範圍設為 -50 至 0 dB；0 dB 代表沒有額外增益。
+          正增益自動啟用 0.8 軟削波，可減少硬削波，但仍可能失真，且無法限制後續混音或真峰值。
+          此安裝包未經 Apple 公證。
           若系統拒絕安裝，請勿停用 SIP 或全域 Gatekeeper。
 
           移除 Plus：切換至實體音訊輸出，關閉 Plus app，將 Plus app 移到垃圾桶；
@@ -337,15 +405,15 @@ jobs:
           README
           cp upstream-commit.txt gain-source.patch dmg-content/
           cp upstream/LICENSE dmg-content/UPSTREAM-LICENSE.txt
-          hdiutil create -volname 'Proxy Audio Device Plus V4.1' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevicePlus-V4.1-arm64.dmg
-          hdiutil verify dist/ProxyAudioDevicePlus-V4.1-arm64.dmg
-          cp dmg-content/ProxyAudioDevicePlus-V4.1.pkg dist/
+          hdiutil create -volname 'Proxy Audio Device Plus V4.3' -srcfolder dmg-content -format UDZO -ov dist/ProxyAudioDevicePlus-V4.3-arm64.dmg
+          hdiutil verify dist/ProxyAudioDevicePlus-V4.3-arm64.dmg
+          cp dmg-content/ProxyAudioDevicePlus-V4.3.pkg dist/
           cp upstream-commit.txt gain-source.patch payload-files.txt dist/
           (cd dist && shasum -a 256 *.dmg *.pkg > SHA256SUMS.txt)
       - name: Upload Plus DMG and installer
         uses: actions/upload-artifact@v4
         with:
-          name: ProxyAudioDevicePlus-V4.1-arm64
+          name: ProxyAudioDevicePlus-V4.3-arm64
           path: dist/
           if-no-files-found: error
       - name: Upload build diagnostics
