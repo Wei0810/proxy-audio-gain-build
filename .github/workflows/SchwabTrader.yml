@@ -130,7 +130,8 @@ jobs:
               val api = SchwabApi(store)
 
               // ---- session / navigation ----
-              var loggedIn by mutableStateOf(store.refreshToken != null)
+              var loggedIn by mutableStateOf(store.refreshToken != null || store.mode == "free")
+              var free by mutableStateOf(store.mode == "free")
               var inWebLogin by mutableStateOf(false)
               var busy by mutableStateOf(false)
               var message by mutableStateOf<String?>(null)
@@ -154,7 +155,11 @@ jobs:
               var streamOn by mutableStateOf(false)
               val watchlist = mutableStateListOf<String>().apply { addAll(store.watchlist.split(",").filter { it.isNotBlank() }) }
               var watchQuotes by mutableStateOf<Map<String, Quote>>(emptyMap())
-              val indexSymbols = listOf("\$SPX", "\$DJI", "\$COMPX")
+              val indexSymbols: List<String>
+                  get() = if (free) listOf("^GSPC", "^DJI", "^IXIC", "^TWII") else listOf("\$SPX", "\$DJI", "\$COMPX")
+              val yahoo = YahooApi()
+              val holdings = mutableStateListOf<Holding>()
+              var holdQuotes by mutableStateOf<Map<String, Quote>>(emptyMap())
 
               // ---- market tab ----
               var moverIndex by mutableStateOf("\$SPX")
@@ -194,7 +199,12 @@ jobs:
               })
 
               init {
-                  if (loggedIn) viewModelScope.launch { guarded { bootstrap() } }
+                  if (free) {
+                      loadFreePrefs()
+                      viewModelScope.launch { guarded { freeRefreshAll() } }
+                  } else if (loggedIn) {
+                      viewModelScope.launch { guarded { bootstrap() } }
+                  }
               }
 
               // =============== lifecycle ===============
@@ -212,13 +222,14 @@ jobs:
                       while (isActive) {
                           guarded(show = false) { tick(n) }
                           n++
-                          delay(1000)
+                          delay(if (free) 5000L else 1000L)
                       }
                   }
               }
 
               private suspend fun tick(n: Int) {
                   if (demo) { demoTick(n); return }
+                  if (free) { freeTick(n); return }
                   when (tab) {
                       Tab.HOME -> if (n % 5 == 0) refreshWatch()
                       Tab.MARKET -> if (n % 30 == 0) refreshMovers()
@@ -229,6 +240,125 @@ jobs:
                       }
                       Tab.PORTFOLIO -> if (n % 10 == 0) refreshAccount()
                   }
+              }
+
+              // =============== free viewing mode (Yahoo Finance, no account) ===============
+
+              fun enterFree() {
+                  store.mode = "free"
+                  free = true
+                  demo = false
+                  loggedIn = true
+                  inWebLogin = false
+                  tab = Tab.HOME
+                  tradeSub = TradeSub.ORDER
+                  resetMarketState()
+                  loadFreePrefs()
+                  if (fg) startLoop()
+                  updateStreaming()
+                  viewModelScope.launch { guarded { freeRefreshAll() } }
+              }
+
+              private fun loadFreePrefs() {
+                  watchlist.clear()
+                  watchlist.addAll(store.watchlistFree.split(",").filter { it.isNotBlank() })
+                  symbol = store.lastSymbolFree
+                  holdings.clear()
+                  holdings.addAll(parseHoldings(store.holdings))
+                  moverIndex = "US"
+              }
+
+              private fun resetMarketState() {
+                  candles = emptyList(); quote = null; bids = emptyList(); asks = emptyList()
+                  movers = emptyList(); watchQuotes = emptyMap()
+                  balances = null; positions = emptyList(); orders = emptyList()
+              }
+
+              private suspend fun freeRefreshAll() {
+                  freeRefreshWatch()
+                  freeRefreshQuote()
+                  freeRefreshCandles()
+              }
+
+              private suspend fun freeRefreshWatch() {
+                  watchQuotes = yahoo.quotes(watchlist.toList() + indexSymbols)
+              }
+
+              private suspend fun freeRefreshQuote() {
+                  yahoo.quote(symbol)?.let {
+                      quote = it
+                      mergeLive(it.last)
+                  }
+              }
+
+              private suspend fun freeRefreshCandles() {
+                  val s = symbol
+                  val t = tf
+                  val list = yahoo.history(s, t)
+                  if (s == symbol && t == tf && list.isNotEmpty()) {
+                      candles = list
+                      quote?.let { mergeLive(it.last) }
+                  }
+              }
+
+              private suspend fun freeRefreshMovers() {
+                  val universe = if (moverIndex == "TW") YahooApi.TW_UNIVERSE else YahooApi.US_UNIVERSE
+                  val qs = yahoo.quotes(universe)
+                  val list = universe.mapNotNull { qs[it] }
+                  movers = (if (moverUp) list.sortedByDescending { it.changePct } else list.sortedBy { it.changePct }).take(10)
+              }
+
+              private suspend fun freeRefreshHoldings() {
+                  holdQuotes = if (holdings.isEmpty()) emptyMap() else yahoo.quotes(holdings.map { it.symbol })
+              }
+
+              /** One tick = 5 s in free mode (battery friendly). */
+              private suspend fun freeTick(n: Int) {
+                  when (tab) {
+                      Tab.HOME -> if (n % 2 == 0) freeRefreshWatch()
+                      Tab.MARKET -> if (n % 6 == 0) freeRefreshMovers()
+                      Tab.TRADE -> {
+                          if (n % 2 == 0) freeRefreshQuote()
+                          if (n % 6 == 0) freeRefreshCandles()
+                      }
+                      Tab.PORTFOLIO -> if (n % 3 == 0) freeRefreshHoldings()
+                  }
+              }
+
+              /** Taiwan codes like 2330 are tried as 2330.TW then 2330.TWO (OTC). */
+              private suspend fun resolveFree(raw: String): Pair<String, Quote>? {
+                  val u = raw.trim().uppercase()
+                  val candidates = if (Regex("\\d{4,6}[A-Z]?").matches(u)) listOf("$u.TW", "$u.TWO") else listOf(u)
+                  for (c in candidates) {
+                      val q = yahoo.quote(c)
+                      if (q != null) return c to q
+                  }
+                  return null
+              }
+
+              private fun saveWatch() {
+                  val joined = watchlist.joinToString(",")
+                  if (free) store.watchlistFree = joined else store.watchlist = joined
+              }
+
+              fun addHolding(raw: String, qty: Double, cost: Double) {
+                  viewModelScope.launch {
+                      guarded {
+                          val r = resolveFree(raw)
+                          if (r == null) {
+                              message = "找不到代號 ${raw.trim().uppercase()}"
+                              return@guarded
+                          }
+                          holdings.add(Holding(r.first, qty, cost))
+                          store.holdings = encodeHoldings(holdings)
+                          freeRefreshHoldings()
+                      }
+                  }
+              }
+
+              fun removeHolding(h: Holding) {
+                  holdings.remove(h)
+                  store.holdings = encodeHoldings(holdings)
               }
 
               // =============== demo mode (offline, simulated data) ===============
@@ -287,6 +417,7 @@ jobs:
               /** Streaming only runs while the Trade tab is visible, to save battery and API quota. */
               private fun updateStreaming() {
                   if (demo) { streamOn = tab == Tab.TRADE; return }
+                  if (free) { streamOn = false; return }
                   val should = fg && loggedIn && tab == Tab.TRADE
                   if (should) {
                       streamer.start(symbol)
@@ -388,13 +519,27 @@ jobs:
               }
 
               fun logout() {
-                  if (demo) {
-                      demo = false
-                      tradingEnabled = store.tradingEnabled
+                  if (free || demo) {
+                      if (free) {
+                          free = false
+                          store.mode = ""
+                          moverIndex = "\$SPX"
+                      }
+                      if (demo) {
+                          demo = false
+                          tradingEnabled = store.tradingEnabled
+                      }
                       streamOn = false
+                      resetMarketState()
+                      holdings.clear(); holdQuotes = emptyMap()
                       watchlist.clear()
                       watchlist.addAll(store.watchlist.split(",").filter { it.isNotBlank() })
-                      candles = emptyList(); quote = null; bids = emptyList(); asks = emptyList()
+                      symbol = store.lastSymbol
+                      loggedIn = false
+                      loopJob?.cancel()
+                      updateStreaming()
+                      showSettings = false
+                      return
                   }
                   store.clearLogin()
                   loggedIn = false
@@ -457,6 +602,19 @@ jobs:
               fun selectTab(t: Tab) {
                   tab = t
                   updateStreaming()
+                  if (free) {
+                      viewModelScope.launch {
+                          guarded {
+                              when (t) {
+                                  Tab.HOME -> freeRefreshWatch()
+                                  Tab.MARKET -> freeRefreshMovers()
+                                  Tab.TRADE -> { freeRefreshQuote(); freeRefreshCandles() }
+                                  Tab.PORTFOLIO -> freeRefreshHoldings()
+                              }
+                          }
+                      }
+                      return
+                  }
                   if (demo) { demoRefresh(); return }
                   viewModelScope.launch {
                       guarded {
@@ -477,6 +635,24 @@ jobs:
               fun changeSymbol(raw: String, goTrade: Boolean = false) {
                   val u = raw.trim().uppercase()
                   if (u.isEmpty()) return
+                  if (free) {
+                      viewModelScope.launch {
+                          guarded {
+                              val r = resolveFree(u)
+                              if (r == null) {
+                                  message = "找不到代號 $u（台股請輸入如 2330 或 2330.TW）"
+                                  return@guarded
+                              }
+                              symbol = r.first
+                              store.lastSymbolFree = r.first
+                              quote = r.second
+                              candles = emptyList()
+                              if (goTrade) { tab = Tab.TRADE; tradeSub = TradeSub.ORDER }
+                              freeRefreshCandles()
+                          }
+                      }
+                      return
+                  }
                   if (demo) {
                       symbol = u
                       quote = Demo.quote(u)
@@ -512,6 +688,7 @@ jobs:
               fun changeTf(t: TF) {
                   tf = t
                   candles = emptyList()
+                  if (free) { viewModelScope.launch { guarded { freeRefreshCandles() } }; return }
                   if (demo) { candles = Demo.candles(symbol, t); return }
                   viewModelScope.launch { guarded { refreshCandles() } }
               }
@@ -520,6 +697,7 @@ jobs:
                   moverIndex = index
                   moverUp = up
                   movers = emptyList()
+                  if (free) { viewModelScope.launch { guarded { freeRefreshMovers() } }; return }
                   if (demo) { movers = Demo.movers(up); return }
                   viewModelScope.launch { guarded { refreshMovers() } }
               }
@@ -527,6 +705,23 @@ jobs:
               fun addWatch(raw: String) {
                   val u = raw.trim().uppercase()
                   if (u.isEmpty() || u in watchlist) return
+                  if (free) {
+                      viewModelScope.launch {
+                          guarded {
+                              val r = resolveFree(u)
+                              if (r == null) {
+                                  message = "找不到代號 $u"
+                                  return@guarded
+                              }
+                              if (r.first !in watchlist) {
+                                  watchlist.add(r.first)
+                                  saveWatch()
+                                  freeRefreshWatch()
+                              }
+                          }
+                      }
+                      return
+                  }
                   if (demo) { watchlist.add(u); watchQuotes = Demo.quotes(watchlist.toList() + indexSymbols); return }
                   viewModelScope.launch {
                       guarded {
@@ -540,7 +735,7 @@ jobs:
 
               fun removeWatch(s: String) {
                   watchlist.remove(s)
-                  if (!demo) store.watchlist = watchlist.joinToString(",")
+                  if (!demo) saveWatch()
               }
 
               // =============== settings ===============
@@ -806,6 +1001,7 @@ jobs:
           import androidx.compose.ui.unit.sp
           import app.schwabtrader.ui.AppTheme
           import app.schwabtrader.ui.C
+          import app.schwabtrader.ui.FreePortfolioScreen
           import app.schwabtrader.ui.HomeScreen
           import app.schwabtrader.ui.LocalUpDown
           import app.schwabtrader.ui.LoginScreen
@@ -869,7 +1065,7 @@ jobs:
                               Tab.HOME -> HomeScreen(vm)
                               Tab.MARKET -> MarketScreen(vm)
                               Tab.TRADE -> TradeScreen(vm)
-                              Tab.PORTFOLIO -> PortfolioScreen(vm)
+                              Tab.PORTFOLIO -> if (vm.free) FreePortfolioScreen(vm) else PortfolioScreen(vm)
                           }
                       }
                   }
@@ -915,7 +1111,23 @@ jobs:
               val volume: Double = 0.0,
               val change: Double = 0.0,
               val changePct: Double = 0.0,
+              val high52: Double = 0.0,
+              val low52: Double = 0.0,
+              val currency: String = "",
+              val exchange: String = "",
           )
+
+          data class Holding(val symbol: String, val qty: Double, val cost: Double)
+
+          fun encodeHoldings(list: List<Holding>): String = list.joinToString(";") { "${it.symbol}|${it.qty}|${it.cost}" }
+          fun parseHoldings(s: String): List<Holding> = s.split(";").mapNotNull {
+              val p = it.split("|")
+              if (p.size != 3) null else {
+                  val q = p[1].toDoubleOrNull()
+                  val c = p[2].toDoubleOrNull()
+                  if (q == null || c == null) null else Holding(p[0], q, c)
+              }
+          }
 
           data class Candle(val t: Long, val o: Double, val h: Double, val lo: Double, val c: Double, val v: Double)
           data class BookLevel(val price: Double, val size: Double)
@@ -1395,6 +1607,20 @@ jobs:
                   get() = sp.getString("lastSymbol", "NVDA") ?: "NVDA"
                   set(v) { sp.edit().putString("lastSymbol", v).apply() }
 
+              /** "free" = Yahoo viewing mode (no account); empty = Schwab / login screen. */
+              var mode: String
+                  get() = sp.getString("mode", "") ?: ""
+                  set(v) { sp.edit().putString("mode", v).apply() }
+              var watchlistFree: String
+                  get() = sp.getString("watchlistFree", "2330.TW,2317.TW,0050.TW,NVDA,AAPL,TSLA,SPY") ?: ""
+                  set(v) { sp.edit().putString("watchlistFree", v).apply() }
+              var lastSymbolFree: String
+                  get() = sp.getString("lastSymbolFree", "2330.TW") ?: "2330.TW"
+                  set(v) { sp.edit().putString("lastSymbolFree", v).apply() }
+              var holdings: String
+                  get() = sp.getString("holdings", "") ?: ""
+                  set(v) { sp.edit().putString("holdings", v).apply() }
+
               fun clearLogin() {
                   refreshToken = null
                   refreshAt = 0L
@@ -1590,6 +1816,140 @@ jobs:
               }
           }
           __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/YahooApi.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/YahooApi.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.async
+          import kotlinx.coroutines.awaitAll
+          import kotlinx.coroutines.coroutineScope
+          import kotlinx.coroutines.withContext
+          import okhttp3.HttpUrl.Companion.toHttpUrl
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.IOException
+          import java.util.concurrent.TimeUnit
+
+          /** Free market data from Yahoo Finance's public chart endpoint (no key, unofficial, may be delayed). */
+          class YahooApi {
+              companion object {
+                  val US_UNIVERSE = listOf("NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "AVGO", "AMD", "NFLX", "COST", "PLTR", "SMCI", "INTC", "MU")
+                  val TW_UNIVERSE = listOf("2330.TW", "2317.TW", "2454.TW", "2308.TW", "2412.TW", "2882.TW", "2881.TW", "2891.TW", "2603.TW", "3711.TW", "2382.TW", "2303.TW", "1301.TW", "0050.TW", "00878.TW")
+                  private const val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+              }
+
+              private val http = OkHttpClient.Builder()
+                  .connectTimeout(10, TimeUnit.SECONDS)
+                  .readTimeout(15, TimeUnit.SECONDS)
+                  .build()
+
+              /** Returns null when the symbol does not exist. Throws on network / rate-limit errors. */
+              private suspend fun fetch(sym: String, range: String, interval: String): JSONObject? = withContext(Dispatchers.IO) {
+                  var lastCode = 0
+                  var lastErr: IOException? = null
+                  for (host in listOf("query1", "query2")) {
+                      val url = "https://$host.finance.yahoo.com/v8/finance/chart/".toHttpUrl().newBuilder()
+                          .addPathSegment(sym)
+                          .addQueryParameter("range", range)
+                          .addQueryParameter("interval", interval)
+                          .build()
+                      val req = Request.Builder().url(url)
+                          .header("User-Agent", UA)
+                          .header("Accept", "application/json")
+                          .build()
+                      try {
+                          http.newCall(req).execute().use { r ->
+                              val body = r.body?.string().orEmpty()
+                              if (r.code == 404) return@withContext null
+                              if (r.isSuccessful) {
+                                  return@withContext JSONObject(body).optJSONObject("chart")
+                                      ?.optJSONArray("result")?.optJSONObject(0)
+                              }
+                              lastCode = r.code
+                          }
+                      } catch (e: IOException) {
+                          lastErr = e
+                      }
+                  }
+                  if (lastCode != 0) throw ApiError(lastCode, "Yahoo 回應異常（可能請求過於頻繁，稍後再試）")
+                  throw lastErr ?: IOException("Yahoo 無回應")
+              }
+
+              private fun nonNull(a: JSONArray?): List<Double> {
+                  if (a == null) return emptyList()
+                  val out = ArrayList<Double>(a.length())
+                  for (i in 0 until a.length()) if (!a.isNull(i)) out += a.getDouble(i)
+                  return out
+              }
+
+              suspend fun quote(sym: String): Quote? {
+                  val res = fetch(sym, "5d", "1d") ?: return null
+                  val meta = res.optJSONObject("meta") ?: return null
+                  val qd = res.optJSONObject("indicators")?.optJSONArray("quote")?.optJSONObject(0)
+                  val closes = nonNull(qd?.optJSONArray("close"))
+                  val price = meta.d("regularMarketPrice").let { if (it > 0) it else (closes.lastOrNull() ?: 0.0) }
+                  if (price <= 0) return null
+                  val prev = if (closes.size >= 2) closes[closes.size - 2] else meta.d("chartPreviousClose")
+                  val name = meta.optString("longName").ifEmpty { meta.optString("shortName") }.ifEmpty { sym }
+                  return Quote(
+                      symbol = sym, desc = name, last = price,
+                      high = meta.d("regularMarketDayHigh"), low = meta.d("regularMarketDayLow"),
+                      open = nonNull(qd?.optJSONArray("open")).lastOrNull() ?: 0.0,
+                      close = prev, volume = meta.d("regularMarketVolume"),
+                      change = price - prev, changePct = if (prev > 0) (price - prev) / prev * 100.0 else 0.0,
+                      high52 = meta.d("fiftyTwoWeekHigh"), low52 = meta.d("fiftyTwoWeekLow"),
+                      currency = meta.optString("currency"),
+                      exchange = meta.optString("fullExchangeName").ifEmpty { meta.optString("exchangeName") },
+                  )
+              }
+
+              /** Fetches many symbols concurrently. Missing symbols are skipped; throws only if everything failed. */
+              suspend fun quotes(syms: List<String>): Map<String, Quote> = coroutineScope {
+                  val results = syms.distinct().map { s ->
+                      async {
+                          try {
+                              Result.success(s to quote(s))
+                          } catch (e: CancellationException) {
+                              throw e
+                          } catch (e: Exception) {
+                              Result.failure<Pair<String, Quote?>>(e)
+                          }
+                      }
+                  }.awaitAll()
+                  val ok = results.mapNotNull { it.getOrNull() }
+                  if (ok.isEmpty() && results.isNotEmpty()) throw (results.first().exceptionOrNull() ?: IOException("Yahoo 無回應"))
+                  ok.mapNotNull { (s, q) -> if (q != null) s to q else null }.toMap()
+              }
+
+              suspend fun history(sym: String, tf: TF): List<Candle> {
+                  val (range, interval) = when (tf) {
+                      TF.M1 -> "2d" to "1m"
+                      TF.M5 -> "5d" to "5m"
+                      TF.M15 -> "1mo" to "15m"
+                      TF.M30 -> "1mo" to "30m"
+                      TF.D1 -> "1y" to "1d"
+                      TF.W1 -> "5y" to "1wk"
+                      TF.MO -> "10y" to "1mo"
+                  }
+                  val res = fetch(sym, range, interval) ?: return emptyList()
+                  val ts = res.optJSONArray("timestamp") ?: return emptyList()
+                  val q = res.optJSONObject("indicators")?.optJSONArray("quote")?.optJSONObject(0) ?: return emptyList()
+                  val o = q.optJSONArray("open"); val h = q.optJSONArray("high")
+                  val l = q.optJSONArray("low"); val c = q.optJSONArray("close"); val v = q.optJSONArray("volume")
+                  if (o == null || h == null || l == null || c == null) return emptyList()
+                  val out = ArrayList<Candle>(ts.length())
+                  for (i in 0 until ts.length()) {
+                      if (o.isNull(i) || h.isNull(i) || l.isNull(i) || c.isNull(i)) continue
+                      out += Candle(ts.getLong(i) * 1000L, o.getDouble(i), h.getDouble(i), l.getDouble(i), c.getDouble(i), if (v != null && !v.isNull(i)) v.getDouble(i) else 0.0)
+                  }
+                  return out
+              }
+          }
+          __EOF__
           mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/CandleChart.kt')"
           cat > 'app/src/main/java/app/schwabtrader/ui/CandleChart.kt' <<'__EOF__'
           package app.schwabtrader.ui
@@ -1755,8 +2115,11 @@ jobs:
                   verticalArrangement = Arrangement.spacedBy(12.dp),
               ) {
                   Text("Schwab Trader", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                  Button(onClick = { vm.enterDemo() }, modifier = Modifier.fillMaxWidth()) { Text("先看看示範介面（不需帳號）") }
-                  Text("示範模式使用模擬資料，不會連線嘉信，可以完整操作所有畫面。", color = C.sub, fontSize = 12.sp)
+                  Button(onClick = { vm.enterFree() }, modifier = Modifier.fillMaxWidth()) { Text("免費看盤（免帳號・美股＋台股）") }
+                  Text("使用 Yahoo Finance 公開資料：自選股、K 線、漲跌榜、持倉損益。不能下單。", color = C.sub, fontSize = 12.sp)
+                  OutlinedButton(onClick = { vm.enterDemo() }, modifier = Modifier.fillMaxWidth()) { Text("示範介面（模擬交易）") }
+                  Text("使用模擬資料，可以操作下單畫面，不會連線任何服務。", color = C.sub, fontSize = 12.sp)
+                  Text("嘉信 API 登入（申請通過後使用）", fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
                   Text("使用嘉信 Trader API。請先在 developer.schwab.com 建立 App，取得 App Key 與 Secret，並把下方的 Callback URL 設為相同值。", color = C.sub, fontSize = 13.sp)
                   OutlinedTextField(key, { key = it }, label = { Text("App Key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                   OutlinedTextField(
@@ -1854,6 +2217,7 @@ jobs:
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
           import app.schwabtrader.AppVM
+          import app.schwabtrader.Holding
           import app.schwabtrader.Quote
           import app.schwabtrader.fmtMoney
           import app.schwabtrader.fmtPct
@@ -1896,8 +2260,8 @@ jobs:
                           val q = vm.watchQuotes[s]
                           val ud = LocalUpDown.current
                           CardBox(Modifier.weight(1f)) {
-                              Text(s.removePrefix("$"), color = C.sub, fontSize = 12.sp)
-                              Text(if (q != null) fmtMoney(q.last) else "--", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                              Text(indexLabel(s), color = C.sub, fontSize = 12.sp, maxLines = 1)
+                              Text(if (q != null) fmtMoney(q.last) else "--", fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                               Text(if (q != null) fmtPct(q.changePct) else "", color = pnlColor(q?.changePct ?: 0.0, ud), fontSize = 12.sp)
                           }
                       }
@@ -1906,14 +2270,14 @@ jobs:
                       Text("自選", fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                       TextButton(onClick = { add = true }) { Text("＋ 新增") }
                   }
-                  Text("點選進入交易，長按移除", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                  Text(if (vm.free) "點選看個股，長按移除" else "點選進入交易，長按移除", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
                   for (s in vm.watchlist) {
                       val q = vm.watchQuotes[s] ?: Quote(s)
                       QuoteRow(q, onClick = { vm.openSymbol(s) }, onLong = { remove = s })
                   }
                   Spacer(Modifier.height(24.dp))
               }
-              if (add) SymbolDialog("新增自選", "例如 TSLA", onDismiss = { add = false }) { vm.addWatch(it); add = false }
+              if (add) SymbolDialog("新增自選", if (vm.free) "例如 TSLA、2330" else "例如 TSLA", onDismiss = { add = false }) { vm.addWatch(it); add = false }
               remove?.let { s ->
                   AlertDialog(
                       onDismissRequest = { remove = null }, containerColor = C.card,
@@ -1929,7 +2293,7 @@ jobs:
               Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                   Text("市場排行", Modifier.padding(16.dp, 12.dp, 16.dp, 4.dp), fontSize = 18.sp, fontWeight = FontWeight.Bold)
                   Row(Modifier.padding(horizontal = 6.dp)) {
-                      for ((label, sym) in listOf("S&P 500" to "\$SPX", "道瓊" to "\$DJI", "那斯達克" to "\$COMPX")) Pill(label, vm.moverIndex == sym) { vm.setMover(sym, vm.moverUp) }
+                      for ((label, sym) in (if (vm.free) listOf("美股熱門" to "US", "台股熱門" to "TW") else listOf("S&P 500" to "\$SPX", "道瓊" to "\$DJI", "那斯達克" to "\$COMPX"))) Pill(label, vm.moverIndex == sym) { vm.setMover(sym, vm.moverUp) }
                   }
                   Row(Modifier.padding(horizontal = 6.dp)) {
                       Pill("漲幅榜", vm.moverUp) { vm.setMover(vm.moverIndex, true) }
@@ -1990,7 +2354,7 @@ jobs:
                       Text("設定", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                       TextButton(onClick = { vm.showSettings = false }) { Text("完成") }
                   }
-                  CardBox(Modifier.fillMaxWidth()) {
+                  if (!vm.free) CardBox(Modifier.fillMaxWidth()) {
                       Row(verticalAlignment = Alignment.CenterVertically) {
                           Column(Modifier.weight(1f)) {
                               Text("啟用下單功能", fontWeight = FontWeight.Medium)
@@ -2018,13 +2382,13 @@ jobs:
                       }
                   }
                   CardBox(Modifier.fillMaxWidth()) {
-                      Text("授權狀態", fontWeight = FontWeight.Medium)
+                      Text(if (vm.free) "資料來源" else "授權狀態", fontWeight = FontWeight.Medium)
                       Text(
-                          if (vm.demo) "示範模式：目前使用模擬資料，沒有連線到嘉信。" else if (days > 0) "Refresh token 約剩 ${String.format(Locale.US, "%.1f", days)} 天，到期後需重新登入。" else "授權已到期或尚未登入。",
-                          color = if (days in 0.0..1.0) C.red else C.sub, fontSize = 13.sp,
+                          if (vm.free) "Yahoo Finance 公開資料（免費、非官方）。美股報價約即時，部分市場可能延遲約 15–20 分鐘；不提供下單。" else if (vm.demo) "示範模式：目前使用模擬資料，沒有連線到嘉信。" else if (days > 0) "Refresh token 約剩 ${String.format(Locale.US, "%.1f", days)} 天，到期後需重新登入。" else "授權已到期或尚未登入。",
+                          color = if (!vm.demo && !vm.free && days in 0.0..1.0) C.red else C.sub, fontSize = 13.sp,
                       )
                   }
-                  OutlinedButton(onClick = { vm.logout() }, Modifier.fillMaxWidth()) { Text(if (vm.demo) "離開示範模式" else "登出並清除授權", color = C.red) }
+                  OutlinedButton(onClick = { vm.logout() }, Modifier.fillMaxWidth()) { Text(if (vm.free) "離開看盤模式" else if (vm.demo) "離開示範模式" else "登出並清除授權", color = C.red) }
               }
               if (confirmTrade) {
                   AlertDialog(
@@ -2035,6 +2399,110 @@ jobs:
                       dismissButton = { TextButton(onClick = { confirmTrade = false }) { Text("取消") } },
                   )
               }
+          }
+
+
+          private fun indexLabel(s: String): String = when (s) {
+              "\$SPX", "^GSPC" -> "S&P 500"
+              "\$DJI", "^DJI" -> "道瓊"
+              "\$COMPX", "^IXIC" -> "那斯達克"
+              "^TWII" -> "台股加權"
+              else -> s
+          }
+
+          @OptIn(ExperimentalFoundationApi::class)
+          @Composable
+          fun FreePortfolioScreen(vm: AppVM) {
+              val ud = LocalUpDown.current
+              var add by remember { mutableStateOf(false) }
+              var del by remember { mutableStateOf<Holding?>(null) }
+              val rows = vm.holdings.map { h -> Pair(h, vm.holdQuotes[h.symbol]) }
+              val priced = rows.filter { it.second != null }
+              val byCurrency = priced.groupBy { it.second!!.currency.ifEmpty { "?" } }
+
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("我的持倉", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      Icon(Icons.Filled.Settings, "設定", tint = C.sub, modifier = Modifier.clickable { vm.showSettings = true }.padding(8.dp))
+                  }
+                  Text("自行輸入持倉，用最新報價計算損益。資料只存在這支手機上。", color = C.sub, fontSize = 12.sp)
+                  if (byCurrency.isNotEmpty()) CardBox(Modifier.fillMaxWidth()) {
+                      for ((cur, list) in byCurrency) {
+                          val value = list.sumOf { it.first.qty * it.second!!.last }
+                          val cost = list.sumOf { it.first.qty * it.first.cost }
+                          val pl = value - cost
+                          val pct = if (cost > 0) pl / cost * 100.0 else 0.0
+                          Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                              Text(cur + " 市值", color = C.sub, modifier = Modifier.weight(1f))
+                              Column(horizontalAlignment = Alignment.End) {
+                                  Text(fmtMoney(value), fontWeight = FontWeight.Medium)
+                                  Text(fmtSigned(pl) + "（" + fmtPct(pct) + "）", color = pnlColor(pl, ud), fontSize = 12.sp)
+                              }
+                          }
+                      }
+                  }
+                  Button(onClick = { add = true }, Modifier.fillMaxWidth()) { Text("＋ 新增持倉") }
+                  if (rows.isEmpty()) Text("還沒有持倉。台股輸入代號即可，例如 2330。", color = C.sub, fontSize = 13.sp)
+                  for ((h, q) in rows) {
+                      CardBox(Modifier.fillMaxWidth().combinedClickable(onClick = { vm.openSymbol(h.symbol) }, onLongClick = { del = h })) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Column(Modifier.weight(1f)) {
+                                  Text(h.symbol, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                  Text(fmtQty(h.qty) + " 股 ・ 成本 " + fmtPrice(h.cost), color = C.sub, fontSize = 12.sp)
+                              }
+                              if (q == null) {
+                                  Text("--", color = C.sub)
+                              } else {
+                                  val pl = (q.last - h.cost) * h.qty
+                                  val pct = if (h.cost > 0) (q.last / h.cost - 1.0) * 100.0 else 0.0
+                                  Column(horizontalAlignment = Alignment.End) {
+                                      Text(fmtPrice(q.last), fontWeight = FontWeight.Medium)
+                                      Text(fmtSigned(pl) + "（" + fmtPct(pct) + "）", color = pnlColor(pl, ud), fontSize = 12.sp)
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  Text("長按持倉可刪除", color = C.sub, fontSize = 11.sp)
+                  Spacer(Modifier.height(16.dp))
+              }
+
+              if (add) AddHoldingDialog(onDismiss = { add = false }) { sym, qty, cost -> vm.addHolding(sym, qty, cost); add = false }
+              del?.let { h ->
+                  AlertDialog(
+                      onDismissRequest = { del = null }, containerColor = C.card,
+                      title = { Text("刪除 ${h.symbol} 持倉？") },
+                      confirmButton = { TextButton(onClick = { vm.removeHolding(h); del = null }) { Text("刪除") } },
+                      dismissButton = { TextButton(onClick = { del = null }) { Text("取消") } },
+                  )
+              }
+          }
+
+          @Composable
+          private fun AddHoldingDialog(onDismiss: () -> Unit, onOk: (String, Double, Double) -> Unit) {
+              var sym by remember { mutableStateOf("") }
+              var qty by remember { mutableStateOf("") }
+              var cost by remember { mutableStateOf("") }
+              val q = qty.toDoubleOrNull()
+              val c = cost.toDoubleOrNull()
+              AlertDialog(
+                  onDismissRequest = onDismiss, containerColor = C.card,
+                  title = { Text("新增持倉") },
+                  text = {
+                      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          androidx.compose.material3.OutlinedTextField(sym, { sym = it.uppercase() }, singleLine = true, label = { Text("代號（AAPL、2330）") })
+                          NumField(qty, { qty = it }, "股數", Modifier.fillMaxWidth())
+                          NumField(cost, { cost = it }, "平均成本（每股）", Modifier.fillMaxWidth())
+                      }
+                  },
+                  confirmButton = {
+                      TextButton(
+                          enabled = sym.isNotBlank() && q != null && q > 0 && c != null && c > 0,
+                          onClick = { onOk(sym, q!!, c!!) },
+                      ) { Text("新增") }
+                  },
+                  dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+              )
           }
           __EOF__
           mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/Theme.kt')"
@@ -2226,11 +2694,11 @@ jobs:
           fun TradeScreen(vm: AppVM) {
               Column(Modifier.fillMaxSize()) {
                   Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
-                      TopTab("現股", vm.tradeSub == TradeSub.ORDER) { vm.tradeSub = TradeSub.ORDER }
-                      TopTab("委託單", vm.tradeSub == TradeSub.ORDERS) { vm.tradeSub = TradeSub.ORDERS; vm.refreshOrdersNow() }
+                      TopTab(if (vm.free) "個股" else "現股", vm.tradeSub == TradeSub.ORDER) { vm.tradeSub = TradeSub.ORDER }
+                      if (!vm.free) TopTab("委託單", vm.tradeSub == TradeSub.ORDERS) { vm.tradeSub = TradeSub.ORDERS; vm.refreshOrdersNow() }
                       Spacer(Modifier.weight(1f))
                       Box(Modifier.size(8.dp).background(if (vm.online) (if (vm.streamOn) C.green else C.sub) else C.red, RoundedCornerShape(4.dp)))
-                      Text(if (vm.demo) "示範" else if (!vm.online) "離線" else if (vm.streamOn) "即時" else "輪詢", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp))
+                      Text(if (vm.demo) "示範" else if (!vm.online) "離線" else if (vm.free) "Yahoo" else if (vm.streamOn) "即時" else "輪詢", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp))
                   }
                   when (vm.tradeSub) {
                       TradeSub.ORDER -> OrderPage(vm)
@@ -2260,7 +2728,7 @@ jobs:
                       Column(Modifier.weight(1f).clickable { showSymbol = true }) {
                           Row(verticalAlignment = Alignment.CenterVertically) {
                               Text(vm.symbol, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                              Text("/USD", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = C.sub)
+                              if (!vm.free) Text("/USD", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = C.sub)
                               Icon(Icons.Filled.KeyboardArrowDown, null, tint = C.sub)
                           }
                           Text(q?.desc.orEmpty(), color = C.sub, fontSize = 13.sp, maxLines = 1)
@@ -2270,7 +2738,7 @@ jobs:
                               Text(fmtPct(q?.changePct ?: 0.0), color = pnlColor(q?.changePct ?: 0.0, ud), fontSize = 13.sp)
                           }
                       }
-                      Row(Modifier.background(C.card, RoundedCornerShape(12.dp)).padding(4.dp)) {
+                      if (!vm.free) Row(Modifier.background(C.card, RoundedCornerShape(12.dp)).padding(4.dp)) {
                           Text("圖表", Modifier.clickable { showChart = true }.background(if (showChart) C.card2 else Color.Transparent, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp), color = if (showChart) C.text else C.sub, fontSize = 13.sp)
                           Text("下單", Modifier.clickable { showChart = false }.background(if (!showChart) C.card2 else Color.Transparent, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp), color = if (!showChart) C.text else C.sub, fontSize = 13.sp)
                       }
@@ -2290,14 +2758,45 @@ jobs:
                       CandleChart(vm.candles, q?.last ?: 0.0, vm.tf, Modifier.fillMaxWidth().height(260.dp).padding(horizontal = 8.dp))
                   }
 
-                  Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                  if (vm.free) InfoPanel(vm) else Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                       Column(Modifier.weight(1f)) { OrderForm(vm) }
                       Column(Modifier.weight(1f)) { OrderBookView(vm) }
                   }
                   Spacer(Modifier.height(24.dp))
               }
 
-              if (showSymbol) SymbolDialog("切換代號", "例如 AAPL", onDismiss = { showSymbol = false }) { vm.changeSymbol(it); showSymbol = false }
+              if (showSymbol) SymbolDialog("切換代號", if (vm.free) "例如 AAPL、2330、0050" else "例如 AAPL", onDismiss = { showSymbol = false }) { vm.changeSymbol(it); showSymbol = false }
+          }
+
+          @Composable
+          private fun InfoPanel(vm: AppVM) {
+              val q = vm.quote
+              fun p(v: Double?) = if (v == null || v == 0.0) "--" else fmtPrice(v)
+              val items = listOf(
+                  "開盤" to p(q?.open), "昨收" to p(q?.close),
+                  "今日最高" to p(q?.high), "今日最低" to p(q?.low),
+                  "52週最高" to p(q?.high52), "52週最低" to p(q?.low52),
+                  "成交量" to (if ((q?.volume ?: 0.0) > 0) fmtVol(q!!.volume) else "--"),
+                  "幣別" to (q?.currency?.ifEmpty { "--" } ?: "--"),
+              )
+              Column(Modifier.padding(12.dp)) {
+                  CardBox(Modifier.fillMaxWidth()) {
+                      for (row in items.chunked(2)) {
+                          Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                              for ((label, value) in row) {
+                                  Row(Modifier.weight(1f).padding(end = 10.dp)) {
+                                      Text(label, color = C.sub, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                      Text(value, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                  }
+                              }
+                          }
+                      }
+                      Text(
+                          "${q?.exchange.orEmpty()}　資料來源 Yahoo Finance，可能有延遲，僅供參考",
+                          color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp),
+                      )
+                  }
+              }
           }
 
           @Composable
