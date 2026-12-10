@@ -138,6 +138,7 @@ jobs:
               var tab by mutableStateOf(Tab.TRADE)
               var tradeSub by mutableStateOf(TradeSub.ORDER)
               var showSettings by mutableStateOf(false)
+              var demo by mutableStateOf(false)
 
               // ---- settings ----
               var tradingEnabled by mutableStateOf(store.tradingEnabled)
@@ -217,6 +218,7 @@ jobs:
               }
 
               private suspend fun tick(n: Int) {
+                  if (demo) { demoTick(n); return }
                   when (tab) {
                       Tab.HOME -> if (n % 5 == 0) refreshWatch()
                       Tab.MARKET -> if (n % 30 == 0) refreshMovers()
@@ -229,8 +231,62 @@ jobs:
                   }
               }
 
+              // =============== demo mode (offline, simulated data) ===============
+
+              fun enterDemo() {
+                  Demo.reset()
+                  demo = true
+                  tradingEnabled = true // in-memory only; real setting is restored on exit
+                  loggedIn = true
+                  inWebLogin = false
+                  tab = Tab.TRADE
+                  tradeSub = TradeSub.ORDER
+                  candles = emptyList()
+                  demoRefresh()
+                  message = "示範模式：使用模擬資料，不會連線嘉信"
+                  if (fg) startLoop()
+                  updateStreaming()
+              }
+
+              private fun demoAccount() {
+                  val (b, p) = Demo.account()
+                  balances = b
+                  positions = p
+                  orders = Demo.orders()
+              }
+
+              private fun demoRefresh() {
+                  watchQuotes = Demo.quotes(watchlist.toList() + indexSymbols)
+                  movers = Demo.movers(moverUp)
+                  quote = Demo.quote(symbol)
+                  if (candles.isEmpty()) candles = Demo.candles(symbol, tf)
+                  val (b, a) = Demo.book(symbol)
+                  bids = b
+                  asks = a
+                  demoAccount()
+              }
+
+              private fun demoTick(n: Int) {
+                  Demo.step()
+                  when (tab) {
+                      Tab.HOME -> watchQuotes = Demo.quotes(watchlist.toList() + indexSymbols)
+                      Tab.MARKET -> if (n % 10 == 0) movers = Demo.movers(moverUp)
+                      Tab.TRADE -> {
+                          val q = Demo.quote(symbol)
+                          quote = q
+                          val (b, a) = Demo.book(symbol)
+                          bids = b
+                          asks = a
+                          mergeLive(q.last)
+                          demoAccount()
+                      }
+                      Tab.PORTFOLIO -> demoAccount()
+                  }
+              }
+
               /** Streaming only runs while the Trade tab is visible, to save battery and API quota. */
               private fun updateStreaming() {
+                  if (demo) { streamOn = tab == Tab.TRADE; return }
                   val should = fg && loggedIn && tab == Tab.TRADE
                   if (should) {
                       streamer.start(symbol)
@@ -332,6 +388,14 @@ jobs:
               }
 
               fun logout() {
+                  if (demo) {
+                      demo = false
+                      tradingEnabled = store.tradingEnabled
+                      streamOn = false
+                      watchlist.clear()
+                      watchlist.addAll(store.watchlist.split(",").filter { it.isNotBlank() })
+                      candles = emptyList(); quote = null; bids = emptyList(); asks = emptyList()
+                  }
                   store.clearLogin()
                   loggedIn = false
                   loopJob?.cancel()
@@ -393,6 +457,7 @@ jobs:
               fun selectTab(t: Tab) {
                   tab = t
                   updateStreaming()
+                  if (demo) { demoRefresh(); return }
                   viewModelScope.launch {
                       guarded {
                           when (t) {
@@ -412,6 +477,17 @@ jobs:
               fun changeSymbol(raw: String, goTrade: Boolean = false) {
                   val u = raw.trim().uppercase()
                   if (u.isEmpty()) return
+                  if (demo) {
+                      symbol = u
+                      quote = Demo.quote(u)
+                      candles = Demo.candles(u, tf)
+                      val (b, a) = Demo.book(u)
+                      bids = b
+                      asks = a
+                      if (goTrade) { tab = Tab.TRADE; tradeSub = TradeSub.ORDER }
+                      updateStreaming()
+                      return
+                  }
                   viewModelScope.launch {
                       guarded {
                           val q = api.quotes(listOf(u))[u]
@@ -436,6 +512,7 @@ jobs:
               fun changeTf(t: TF) {
                   tf = t
                   candles = emptyList()
+                  if (demo) { candles = Demo.candles(symbol, t); return }
                   viewModelScope.launch { guarded { refreshCandles() } }
               }
 
@@ -443,12 +520,14 @@ jobs:
                   moverIndex = index
                   moverUp = up
                   movers = emptyList()
+                  if (demo) { movers = Demo.movers(up); return }
                   viewModelScope.launch { guarded { refreshMovers() } }
               }
 
               fun addWatch(raw: String) {
                   val u = raw.trim().uppercase()
                   if (u.isEmpty() || u in watchlist) return
+                  if (demo) { watchlist.add(u); watchQuotes = Demo.quotes(watchlist.toList() + indexSymbols); return }
                   viewModelScope.launch {
                       guarded {
                           if (api.quotes(listOf(u))[u] == null) { message = "找不到代號 $u"; return@guarded }
@@ -461,12 +540,12 @@ jobs:
 
               fun removeWatch(s: String) {
                   watchlist.remove(s)
-                  store.watchlist = watchlist.joinToString(",")
+                  if (!demo) store.watchlist = watchlist.joinToString(",")
               }
 
               // =============== settings ===============
 
-              fun updateTradingEnabled(v: Boolean) { tradingEnabled = v; store.tradingEnabled = v }
+              fun updateTradingEnabled(v: Boolean) { tradingEnabled = v; if (!demo) store.tradingEnabled = v }
               fun updateRedUp(v: Boolean) { redUp = v; store.redUp = v }
               fun chooseAccount(hash: String) {
                   store.accountHash = hash
@@ -477,6 +556,15 @@ jobs:
               // =============== orders ===============
 
               fun submitOrder(buy: Boolean, qty: Int, limit: Double?, extended: Boolean, tp: Double?, sl: Double?) {
+                  if (demo) {
+                      try {
+                          message = Demo.place(symbol, buy, qty, limit)
+                          demoAccount()
+                      } catch (e: IllegalStateException) {
+                          message = e.message
+                      }
+                      return
+                  }
                   val hash = store.accountHash
                   if (hash == null) { message = "尚未取得帳戶"; return }
                   if (!tradingEnabled) { message = "下單功能未啟用"; return }
@@ -493,6 +581,7 @@ jobs:
               }
 
               fun cancelOrder(id: Long) {
+                  if (demo) { Demo.cancel(id); message = "（示範）已取消 #$id"; orders = Demo.orders(); return }
                   val hash = store.accountHash ?: return
                   viewModelScope.launch {
                       guarded {
@@ -504,7 +593,180 @@ jobs:
               }
 
               fun refreshOrdersNow() {
+                  if (demo) { orders = Demo.orders(); return }
                   viewModelScope.launch { guarded { refreshAccount() } }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/Demo.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/Demo.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.random.Random
+
+          /** Offline simulated market and account, used by the login screen's demo mode. No network, no API. */
+          object Demo {
+              private val names = mapOf(
+                  "NVDA" to "NVIDIA CORP", "AAPL" to "APPLE INC", "MSFT" to "MICROSOFT CORP", "TSLA" to "TESLA INC",
+                  "AMZN" to "AMAZON.COM INC", "SPY" to "SPDR S&P 500 ETF", "QQQ" to "INVESCO QQQ TRUST",
+                  "AMD" to "ADVANCED MICRO DEVICES", "META" to "META PLATFORMS INC", "GOOGL" to "ALPHABET INC CL A",
+                  "AVGO" to "BROADCOM INC", "NFLX" to "NETFLIX INC",
+                  "\$SPX" to "S&P 500 INDEX", "\$DJI" to "DOW JONES INDUSTRIAL", "\$COMPX" to "NASDAQ COMPOSITE",
+              )
+              private val base = mapOf(
+                  "NVDA" to 133.6, "AAPL" to 227.5, "MSFT" to 415.2, "TSLA" to 352.8, "AMZN" to 206.4, "SPY" to 598.3,
+                  "QQQ" to 512.7, "AMD" to 140.2, "META" to 612.0, "GOOGL" to 178.9, "AVGO" to 168.4, "NFLX" to 890.5,
+                  "\$SPX" to 6050.0, "\$DJI" to 44200.0, "\$COMPX" to 19800.0,
+              )
+
+              private val rnd = Random(42)
+              private val prices = HashMap<String, Double>()
+              private val highs = HashMap<String, Double>()
+              private val lows = HashMap<String, Double>()
+              private var cash = 3324.47
+              private val held = LinkedHashMap<String, Pair<Double, Double>>() // symbol -> (qty, avg cost)
+              private val orders = ArrayList<OrderInfo>()
+              private var nextId = 90001L
+
+              private val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+              private fun isoAgo(sec: Long): String = iso.format(Date(System.currentTimeMillis() - sec * 1000))
+              private fun round2(x: Double) = Math.round(x * 100.0) / 100.0
+
+              val symbols: List<String> get() = names.keys.filter { !it.startsWith("\$") }
+
+              fun reset() {
+                  prices.clear(); prices.putAll(base)
+                  highs.clear(); lows.clear()
+                  cash = 3324.47
+                  held.clear()
+                  held["NVDA"] = 120.0 to 118.4
+                  held["AAPL"] = 50.0 to 190.1
+                  held["TSLA"] = 30.0 to 410.5
+                  orders.clear()
+                  orders += OrderInfo(90003L, "MSFT", "BUY", 10.0, 0.0, "LIMIT", 400.0, "WORKING", isoAgo(1800), true)
+                  orders += OrderInfo(90002L, "NVDA", "BUY", 20.0, 20.0, "MARKET", null, "FILLED", isoAgo(86400), false)
+                  orders += OrderInfo(90001L, "AAPL", "SELL", 15.0, 0.0, "LIMIT", 260.0, "CANCELED", isoAgo(172800), false)
+                  nextId = 90004L
+              }
+
+              private fun baseOf(sym: String): Double = base[sym] ?: (20.0 + abs(sym.hashCode()) % 300)
+              private fun price(sym: String): Double = prices.getOrPut(sym) { baseOf(sym) }
+              private fun prevClose(sym: String): Double = baseOf(sym) * (1.0 + ((abs(sym.hashCode()) % 9) - 4) / 100.0)
+
+              fun step() {
+                  for (k in prices.keys.toList()) prices[k] = prices.getValue(k) * (1.0 + (rnd.nextDouble() - 0.5) * 0.0016)
+              }
+
+              fun quote(sym: String): Quote {
+                  val p = price(sym)
+                  val pc = prevClose(sym)
+                  val hi = max(highs[sym] ?: (pc * 1.006), p).also { highs[sym] = it }
+                  val lo = min(lows[sym] ?: (pc * 0.994), p).also { lows[sym] = it }
+                  val spread = max(0.01, round2(p * 0.0004))
+                  val seed = abs(sym.hashCode())
+                  return Quote(
+                      symbol = sym, desc = names[sym] ?: "$sym DEMO CORP", last = p,
+                      bid = p - spread / 2, ask = p + spread / 2,
+                      bidSize = 100.0 + seed % 900, askSize = 100.0 + (seed / 7) % 900,
+                      high = hi, low = lo, open = pc * 1.001, close = pc,
+                      volume = (10 + seed % 90) * 1_000_000.0,
+                      change = p - pc, changePct = (p - pc) / pc * 100.0,
+                  )
+              }
+
+              fun quotes(syms: List<String>): Map<String, Quote> = syms.associateWith { quote(it) }
+
+              fun candles(sym: String, tf: TF): List<Candle> {
+                  val secs: Long = when (tf) {
+                      TF.M1 -> 60L; TF.M5 -> 300L; TF.M15 -> 900L; TF.M30 -> 1800L
+                      TF.D1 -> 86_400L; TF.W1 -> 604_800L; TF.MO -> 2_592_000L
+                  }
+                  val vol = when (tf) {
+                      TF.M1 -> 0.0012; TF.M5 -> 0.0025; TF.M15 -> 0.004; TF.M30 -> 0.0055
+                      TF.D1 -> 0.014; TF.W1 -> 0.03; TF.MO -> 0.06
+                  }
+                  val r = Random(sym.hashCode() * 31 + tf.ordinal)
+                  val n = 160
+                  val now = System.currentTimeMillis() / 1000
+                  val end = now - now % secs
+                  val raw = ArrayList<Candle>(n)
+                  var prev = 100.0
+                  for (i in 0 until n) {
+                      val t = (end - (n - 1 - i) * secs) * 1000
+                      val o = prev
+                      val c = o * (1.0 + (r.nextDouble() - 0.5) * 2.0 * vol)
+                      val h = max(o, c) * (1.0 + r.nextDouble() * vol * 0.5)
+                      val l = min(o, c) * (1.0 - r.nextDouble() * vol * 0.5)
+                      raw += Candle(t, o, h, l, c, 100_000.0 + r.nextDouble() * 900_000.0)
+                      prev = c
+                  }
+                  val k = price(sym) / raw.last().c
+                  return raw.map { Candle(it.t, it.o * k, it.h * k, it.lo * k, it.c * k, it.v) }
+              }
+
+              fun book(sym: String): Pair<List<BookLevel>, List<BookLevel>> {
+                  val p = price(sym)
+                  val tick = max(0.01, round2(p * 0.0007))
+                  val r = Random(sym.hashCode() + (System.currentTimeMillis() / 2000).toInt())
+                  val bids = (0 until 8).map { BookLevel(round2(p - tick * (it + 0.5)), (100 + r.nextInt(1200)).toDouble()) }
+                  val asks = (0 until 8).map { BookLevel(round2(p + tick * (it + 0.5)), (100 + r.nextInt(1200)).toDouble()) }
+                  return bids to asks
+              }
+
+              fun account(): Pair<Balances, List<Position>> {
+                  val pos = held.map { (s, v) ->
+                      val p = price(s)
+                      val pc = prevClose(s)
+                      Position(s, names[s] ?: s, v.first, v.second, v.first * p, (p - v.second) * v.first, (p - pc) * v.first, (p - pc) / pc * 100.0)
+                  }.sortedByDescending { abs(it.value) }
+                  return Balances(cash + pos.sumOf { it.value }, cash, cash) to pos
+              }
+
+              fun orders(): List<OrderInfo> = orders.sortedByDescending { it.id }
+
+              fun movers(up: Boolean): List<Quote> {
+                  val all = symbols.map { quote(it) }
+                  return (if (up) all.sortedByDescending { it.changePct } else all.sortedBy { it.changePct }).take(10)
+              }
+
+              /** Returns a message to show. Throws IllegalStateException with a user-facing message when rejected. */
+              fun place(sym: String, buy: Boolean, qty: Int, limit: Double?): String {
+                  val q = quote(sym)
+                  val marketable = limit == null || (buy && limit >= q.ask) || (!buy && limit <= q.bid)
+                  val fillPx = if (limit != null && marketable) (if (buy) min(limit, q.ask) else max(limit, q.bid)) else if (buy) q.ask else q.bid
+                  val id = nextId++
+                  val type = if (limit == null) "MARKET" else "LIMIT"
+                  if (!marketable) {
+                      orders += OrderInfo(id, sym, if (buy) "BUY" else "SELL", qty.toDouble(), 0.0, type, limit, "WORKING", isoAgo(0), true)
+                      return "（示範）限價單已掛出 #$id"
+                  }
+                  if (buy) {
+                      val cost = fillPx * qty
+                      if (cost > cash) throw IllegalStateException("（示範）可用資金不足")
+                      cash -= cost
+                      val old = held[sym]
+                      val newQty = (old?.first ?: 0.0) + qty
+                      val newAvg = ((old?.first ?: 0.0) * (old?.second ?: 0.0) + cost) / newQty
+                      held[sym] = newQty to newAvg
+                  } else {
+                      val old = held[sym]
+                      if (old == null || old.first < qty) throw IllegalStateException("（示範）持有股數不足")
+                      cash += fillPx * qty
+                      if (old.first - qty <= 0.0) held.remove(sym) else held[sym] = (old.first - qty) to old.second
+                  }
+                  orders += OrderInfo(id, sym, if (buy) "BUY" else "SELL", qty.toDouble(), qty.toDouble(), type, limit, "FILLED", isoAgo(0), false)
+                  return "（示範）已成交 $sym × $qty @ ${fmtPrice(fillPx)}"
+              }
+
+              fun cancel(id: Long) {
+                  val i = orders.indexOfFirst { it.id == id }
+                  if (i >= 0) orders[i] = orders[i].copy(status = "CANCELED", cancelable = false)
               }
           }
           __EOF__
@@ -594,12 +856,21 @@ jobs:
           @Composable
           private fun MainScaffold(vm: AppVM) {
               Column(Modifier.fillMaxSize()) {
-                  Box(Modifier.weight(1f).fillMaxWidth().statusBarsPadding()) {
-                      when (vm.tab) {
-                          Tab.HOME -> HomeScreen(vm)
-                          Tab.MARKET -> MarketScreen(vm)
-                          Tab.TRADE -> TradeScreen(vm)
-                          Tab.PORTFOLIO -> PortfolioScreen(vm)
+                  Column(Modifier.weight(1f).fillMaxWidth().statusBarsPadding()) {
+                      if (vm.demo) {
+                          Text(
+                              "示範模式・模擬資料，非真實報價", color = C.sub, fontSize = 11.sp,
+                              modifier = Modifier.fillMaxWidth().background(C.card2).padding(vertical = 3.dp),
+                              textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                          )
+                      }
+                      Box(Modifier.weight(1f).fillMaxWidth()) {
+                          when (vm.tab) {
+                              Tab.HOME -> HomeScreen(vm)
+                              Tab.MARKET -> MarketScreen(vm)
+                              Tab.TRADE -> TradeScreen(vm)
+                              Tab.PORTFOLIO -> PortfolioScreen(vm)
+                          }
                       }
                   }
                   Row(Modifier.fillMaxWidth().background(C.card).navigationBarsPadding()) {
@@ -1484,6 +1755,8 @@ jobs:
                   verticalArrangement = Arrangement.spacedBy(12.dp),
               ) {
                   Text("Schwab Trader", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                  Button(onClick = { vm.enterDemo() }, modifier = Modifier.fillMaxWidth()) { Text("先看看示範介面（不需帳號）") }
+                  Text("示範模式使用模擬資料，不會連線嘉信，可以完整操作所有畫面。", color = C.sub, fontSize = 12.sp)
                   Text("使用嘉信 Trader API。請先在 developer.schwab.com 建立 App，取得 App Key 與 Secret，並把下方的 Callback URL 設為相同值。", color = C.sub, fontSize = 13.sp)
                   OutlinedTextField(key, { key = it }, label = { Text("App Key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                   OutlinedTextField(
@@ -1747,11 +2020,11 @@ jobs:
                   CardBox(Modifier.fillMaxWidth()) {
                       Text("授權狀態", fontWeight = FontWeight.Medium)
                       Text(
-                          if (days > 0) "Refresh token 約剩 ${String.format(Locale.US, "%.1f", days)} 天，到期後需重新登入。" else "授權已到期或尚未登入。",
+                          if (vm.demo) "示範模式：目前使用模擬資料，沒有連線到嘉信。" else if (days > 0) "Refresh token 約剩 ${String.format(Locale.US, "%.1f", days)} 天，到期後需重新登入。" else "授權已到期或尚未登入。",
                           color = if (days in 0.0..1.0) C.red else C.sub, fontSize = 13.sp,
                       )
                   }
-                  OutlinedButton(onClick = { vm.logout() }, Modifier.fillMaxWidth()) { Text("登出並清除授權", color = C.red) }
+                  OutlinedButton(onClick = { vm.logout() }, Modifier.fillMaxWidth()) { Text(if (vm.demo) "離開示範模式" else "登出並清除授權", color = C.red) }
               }
               if (confirmTrade) {
                   AlertDialog(
@@ -1957,7 +2230,7 @@ jobs:
                       TopTab("委託單", vm.tradeSub == TradeSub.ORDERS) { vm.tradeSub = TradeSub.ORDERS; vm.refreshOrdersNow() }
                       Spacer(Modifier.weight(1f))
                       Box(Modifier.size(8.dp).background(if (vm.online) (if (vm.streamOn) C.green else C.sub) else C.red, RoundedCornerShape(4.dp)))
-                      Text(if (!vm.online) "離線" else if (vm.streamOn) "即時" else "輪詢", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp))
+                      Text(if (vm.demo) "示範" else if (!vm.online) "離線" else if (vm.streamOn) "即時" else "輪詢", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp))
                   }
                   when (vm.tradeSub) {
                       TradeSub.ORDER -> OrderPage(vm)
@@ -2412,6 +2685,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
+          cache-disabled: true
       - name: Build release APK
         working-directory: SchwabTrader
         shell: bash
