@@ -13,7 +13,6 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p SchwabTrader && cd SchwabTrader
-
           mkdir -p "$(dirname 'app/build.gradle.kts')"
           cat > 'app/build.gradle.kts' <<'__EOF__'
           plugins {
@@ -407,10 +406,10 @@ jobs:
               }
 
               fun openSymbol(s: String) {
-                  setSymbol(s, goTrade = true)
+                  changeSymbol(s, goTrade = true)
               }
 
-              fun setSymbol(raw: String, goTrade: Boolean = false) {
+              fun changeSymbol(raw: String, goTrade: Boolean = false) {
                   val u = raw.trim().uppercase()
                   if (u.isEmpty()) return
                   viewModelScope.launch {
@@ -434,7 +433,7 @@ jobs:
                   }
               }
 
-              fun setTf(t: TF) {
+              fun changeTf(t: TF) {
                   tf = t
                   candles = emptyList()
                   viewModelScope.launch { guarded { refreshCandles() } }
@@ -2013,7 +2012,7 @@ jobs:
 
                   if (showChart) {
                       Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp)) {
-                          for (t in TF.entries) Pill(t.label, vm.tf == t) { vm.setTf(t) }
+                          for (t in TF.entries) Pill(t.label, vm.tf == t) { vm.changeTf(t) }
                       }
                       CandleChart(vm.candles, q?.last ?: 0.0, vm.tf, Modifier.fillMaxWidth().height(260.dp).padding(horizontal = 8.dp))
                   }
@@ -2025,7 +2024,7 @@ jobs:
                   Spacer(Modifier.height(24.dp))
               }
 
-              if (showSymbol) SymbolDialog("切換代號", "例如 AAPL", onDismiss = { showSymbol = false }) { vm.setSymbol(it); showSymbol = false }
+              if (showSymbol) SymbolDialog("切換代號", "例如 AAPL", onDismiss = { showSymbol = false }) { vm.changeSymbol(it); showSymbol = false }
           }
 
           @Composable
@@ -2348,7 +2347,6 @@ jobs:
           rootProject.name = "SchwabTrader"
           include(":app")
           __EOF__
-          # Fixed signing key so every build can update the previous install
           base64 -d > release.keystore <<'__EOF__'
           MIIKIAIBAzCCCcoGCSqGSIb3DQEHAaCCCbsEggm3MIIJszCCBboGCSqGSIb3DQEHAaCCBasEggWn
           MIIFozCCBZ8GCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM
@@ -2416,7 +2414,15 @@ jobs:
           gradle-version: 8.10.2
       - name: Build release APK
         working-directory: SchwabTrader
-        run: gradle :app:assembleRelease --no-daemon --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+      - name: Show compile errors
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "^e: |What went wrong" -A3 SchwabTrader/build.log | head -80 || true
       - name: Show APK size
         run: ls -lh SchwabTrader/app/build/outputs/apk/release/
       - uses: actions/upload-artifact@v4
