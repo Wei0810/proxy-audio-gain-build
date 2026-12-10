@@ -1,0 +1,2421 @@
+name: Build SchwabTrader APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Generate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p SchwabTrader && cd SchwabTrader
+
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'__EOF__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "app.schwabtrader"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "app.schwabtrader"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0.0"
+                  resourceConfigurations += listOf("zh-rTW", "en")
+              }
+
+              // Fixed key committed to the repo so every CI build can update the previous install.
+              // This APK is for personal sideloading only; secrets are entered at runtime, never stored here.
+              signingConfigs {
+                  create("release") {
+                      storeFile = rootProject.file("release.keystore")
+                      storePassword = "schwabtrader"
+                      keyAlias = "schwabtrader"
+                      keyPassword = "schwabtrader"
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = true
+                      isShrinkResources = true
+                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+                      signingConfig = signingConfigs.getByName("release")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+              packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-core")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/proguard-rules.pro')"
+          cat > 'app/proguard-rules.pro' <<'__EOF__'
+          -dontwarn okhttp3.internal.platform.**
+          -dontwarn org.conscrypt.**
+          -dontwarn org.bouncycastle.**
+          -dontwarn org.openjsse.**
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.App">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/AppVM.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/AppVM.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import android.app.Application
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateListOf
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+          import androidx.lifecycle.AndroidViewModel
+          import androidx.lifecycle.viewModelScope
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.isActive
+          import kotlinx.coroutines.launch
+          import org.json.JSONObject
+          import java.util.concurrent.ConcurrentHashMap
+
+          class AppVM(app: Application) : AndroidViewModel(app) {
+              val store = Store(app)
+              val api = SchwabApi(store)
+
+              // ---- session / navigation ----
+              var loggedIn by mutableStateOf(store.refreshToken != null)
+              var inWebLogin by mutableStateOf(false)
+              var busy by mutableStateOf(false)
+              var message by mutableStateOf<String?>(null)
+              var online by mutableStateOf(true)
+              var tab by mutableStateOf(Tab.TRADE)
+              var tradeSub by mutableStateOf(TradeSub.ORDER)
+              var showSettings by mutableStateOf(false)
+
+              // ---- settings ----
+              var tradingEnabled by mutableStateOf(store.tradingEnabled)
+              var redUp by mutableStateOf(store.redUp)
+
+              // ---- market data ----
+              var symbol by mutableStateOf(store.lastSymbol)
+              var quote by mutableStateOf<Quote?>(null)
+              var candles by mutableStateOf<List<Candle>>(emptyList())
+              var tf by mutableStateOf(TF.M5)
+              var bids by mutableStateOf<List<BookLevel>>(emptyList())
+              var asks by mutableStateOf<List<BookLevel>>(emptyList())
+              var streamOn by mutableStateOf(false)
+              val watchlist = mutableStateListOf<String>().apply { addAll(store.watchlist.split(",").filter { it.isNotBlank() }) }
+              var watchQuotes by mutableStateOf<Map<String, Quote>>(emptyMap())
+              val indexSymbols = listOf("\$SPX", "\$DJI", "\$COMPX")
+
+              // ---- market tab ----
+              var moverIndex by mutableStateOf("\$SPX")
+              var moverUp by mutableStateOf(true)
+              var movers by mutableStateOf<List<Quote>>(emptyList())
+
+              // ---- account ----
+              var accounts by mutableStateOf<List<Acct>>(emptyList())
+              var balances by mutableStateOf<Balances?>(null)
+              var positions by mutableStateOf<List<Position>>(emptyList())
+              var orders by mutableStateOf<List<OrderInfo>>(emptyList())
+
+              private var fg = false
+              private var loopJob: Job? = null
+              private var flushJob: Job? = null
+              private val pend = ConcurrentHashMap<String, Double>()
+              @Volatile private var pendBook: Pair<List<BookLevel>, List<BookLevel>>? = null
+
+              private val streamer = Streamer(api, viewModelScope, object : Streamer.Listener {
+                  override fun onL1(symbol: String, fields: JSONObject) {
+                      if (symbol != this@AppVM.symbol) return
+                      for (k in fields.keys()) {
+                          if (k.length <= 2 && k[0].isDigit()) {
+                              val v = fields.optDouble(k, Double.NaN)
+                              if (!v.isNaN()) pend[k] = v
+                          }
+                      }
+                  }
+
+                  override fun onBook(symbol: String, bids: List<BookLevel>, asks: List<BookLevel>) {
+                      if (symbol == this@AppVM.symbol) pendBook = bids to asks
+                  }
+
+                  override fun onStatus(connected: Boolean) {
+                      viewModelScope.launch { streamOn = connected }
+                  }
+              })
+
+              init {
+                  if (loggedIn) viewModelScope.launch { guarded { bootstrap() } }
+              }
+
+              // =============== lifecycle ===============
+
+              fun setForeground(f: Boolean) {
+                  fg = f
+                  if (f && loggedIn) startLoop() else loopJob?.cancel()
+                  updateStreaming()
+              }
+
+              private fun startLoop() {
+                  loopJob?.cancel()
+                  loopJob = viewModelScope.launch {
+                      var n = 0
+                      while (isActive) {
+                          guarded(show = false) { tick(n) }
+                          n++
+                          delay(1000)
+                      }
+                  }
+              }
+
+              private suspend fun tick(n: Int) {
+                  when (tab) {
+                      Tab.HOME -> if (n % 5 == 0) refreshWatch()
+                      Tab.MARKET -> if (n % 30 == 0) refreshMovers()
+                      Tab.TRADE -> {
+                          if (!streamOn && n % 3 == 0) refreshQuote()
+                          if (n % 10 == 0) refreshCandles()
+                          if (n % 20 == 0) refreshAccount()
+                      }
+                      Tab.PORTFOLIO -> if (n % 10 == 0) refreshAccount()
+                  }
+              }
+
+              /** Streaming only runs while the Trade tab is visible, to save battery and API quota. */
+              private fun updateStreaming() {
+                  val should = fg && loggedIn && tab == Tab.TRADE
+                  if (should) {
+                      streamer.start(symbol)
+                      if (flushJob?.isActive != true) {
+                          flushJob = viewModelScope.launch {
+                              while (isActive) {
+                                  delay(300)
+                                  flush()
+                              }
+                          }
+                      }
+                  } else {
+                      streamer.stop()
+                      flushJob?.cancel()
+                      pend.clear()
+                      pendBook = null
+                  }
+              }
+
+              private fun flush() {
+                  pendBook?.let { (b, a) ->
+                      pendBook = null
+                      bids = b
+                      asks = a
+                  }
+                  if (pend.isEmpty()) return
+                  val q = quote ?: run { pend.clear(); return }
+                  val p = HashMap(pend)
+                  pend.clear()
+                  fun g(k: String, d: Double) = p[k] ?: d
+                  val last = g("3", q.last)
+                  quote = q.copy(
+                      bid = g("1", q.bid), ask = g("2", q.ask), last = last,
+                      bidSize = g("4", q.bidSize), askSize = g("5", q.askSize),
+                      volume = g("8", q.volume), high = g("10", q.high), low = g("11", q.low),
+                      close = g("12", q.close), open = g("17", q.open),
+                      change = g("18", q.change), changePct = g("42", q.changePct),
+                  )
+                  mergeLive(last)
+              }
+
+              private fun mergeLive(price: Double) {
+                  val c = candles
+                  if (c.isEmpty() || price <= 0) return
+                  val l = c.last()
+                  if (l.c == price && price <= l.h && price >= l.lo) return
+                  candles = c.dropLast(1) + l.copy(c = price, h = maxOf(l.h, price), lo = minOf(l.lo, price))
+              }
+
+              private suspend fun <T> guarded(show: Boolean = true, block: suspend () -> T): T? = try {
+                  val r = block()
+                  online = true
+                  r
+              } catch (e: CancellationException) {
+                  throw e
+              } catch (e: AuthExpired) {
+                  loggedIn = false
+                  loopJob?.cancel()
+                  updateStreaming()
+                  message = "授權已過期，請重新登入"
+                  null
+              } catch (e: ApiError) {
+                  if (show) message = e.message
+                  null
+              } catch (e: Exception) {
+                  online = false
+                  if (show) message = "網路錯誤：${e.message ?: e.javaClass.simpleName}"
+                  null
+              }
+
+              // =============== login ===============
+
+              fun startWebLogin(key: String, secret: String, callback: String) {
+                  store.appKey = key.trim()
+                  store.appSecret = secret.trim()
+                  store.callback = callback.trim().ifEmpty { "https://127.0.0.1" }
+                  inWebLogin = true
+              }
+
+              fun completeLogin(input: String) {
+                  if (busy) return
+                  viewModelScope.launch {
+                      busy = true
+                      try {
+                          api.exchangeCode(input)
+                          loggedIn = true
+                          inWebLogin = false
+                          message = "登入成功"
+                          guarded { bootstrap() }
+                          if (fg) startLoop()
+                          updateStreaming()
+                      } catch (e: Exception) {
+                          inWebLogin = false
+                          message = "登入失敗：${e.message}"
+                      } finally {
+                          busy = false
+                      }
+                  }
+              }
+
+              fun logout() {
+                  store.clearLogin()
+                  loggedIn = false
+                  loopJob?.cancel()
+                  updateStreaming()
+                  balances = null; positions = emptyList(); orders = emptyList()
+                  showSettings = false
+              }
+
+              val refreshDaysLeft: Double
+                  get() = if (store.refreshAt == 0L) 0.0 else 7.0 - (System.currentTimeMillis() - store.refreshAt) / 86_400_000.0
+
+              // =============== data ===============
+
+              private suspend fun bootstrap() {
+                  val accts = api.accountNumbers()
+                  accounts = accts
+                  if (accts.none { it.hash == store.accountHash }) store.accountHash = accts.firstOrNull()?.hash
+                  refreshWatch()
+                  refreshQuote()
+                  refreshCandles()
+                  refreshAccount()
+              }
+
+              private suspend fun refreshWatch() {
+                  watchQuotes = api.quotes(watchlist.toList() + indexSymbols)
+              }
+
+              private suspend fun refreshQuote() {
+                  api.quotes(listOf(symbol))[symbol]?.let {
+                      quote = it
+                      mergeLive(it.last)
+                  }
+              }
+
+              private suspend fun refreshCandles() {
+                  val s = symbol
+                  val t = tf
+                  val list = api.history(s, t)
+                  if (s == symbol && t == tf && list.isNotEmpty()) {
+                      candles = list
+                      quote?.let { mergeLive(it.last) }
+                  }
+              }
+
+              private suspend fun refreshAccount() {
+                  val hash = store.accountHash ?: return
+                  val (b, p) = api.account(hash)
+                  balances = b
+                  positions = p
+                  orders = api.orders(hash)
+              }
+
+              private suspend fun refreshMovers() {
+                  val syms = api.movers(moverIndex, if (moverUp) "PERCENT_CHANGE_UP" else "PERCENT_CHANGE_DOWN")
+                  val qs = api.quotes(syms.take(10))
+                  movers = syms.take(10).mapNotNull { qs[it] }
+              }
+
+              fun selectTab(t: Tab) {
+                  tab = t
+                  updateStreaming()
+                  viewModelScope.launch {
+                      guarded {
+                          when (t) {
+                              Tab.HOME -> refreshWatch()
+                              Tab.MARKET -> refreshMovers()
+                              Tab.TRADE -> { refreshQuote(); refreshCandles(); refreshAccount() }
+                              Tab.PORTFOLIO -> refreshAccount()
+                          }
+                      }
+                  }
+              }
+
+              fun openSymbol(s: String) {
+                  setSymbol(s, goTrade = true)
+              }
+
+              fun setSymbol(raw: String, goTrade: Boolean = false) {
+                  val u = raw.trim().uppercase()
+                  if (u.isEmpty()) return
+                  viewModelScope.launch {
+                      guarded {
+                          val q = api.quotes(listOf(u))[u]
+                          if (q == null) {
+                              message = "找不到代號 $u"
+                              return@guarded
+                          }
+                          symbol = u
+                          store.lastSymbol = u
+                          quote = q
+                          candles = emptyList()
+                          bids = emptyList(); asks = emptyList()
+                          pend.clear(); pendBook = null
+                          if (goTrade) { tab = Tab.TRADE; tradeSub = TradeSub.ORDER }
+                          updateStreaming()
+                          streamer.setSymbol(u)
+                          refreshCandles()
+                      }
+                  }
+              }
+
+              fun setTf(t: TF) {
+                  tf = t
+                  candles = emptyList()
+                  viewModelScope.launch { guarded { refreshCandles() } }
+              }
+
+              fun setMover(index: String, up: Boolean) {
+                  moverIndex = index
+                  moverUp = up
+                  movers = emptyList()
+                  viewModelScope.launch { guarded { refreshMovers() } }
+              }
+
+              fun addWatch(raw: String) {
+                  val u = raw.trim().uppercase()
+                  if (u.isEmpty() || u in watchlist) return
+                  viewModelScope.launch {
+                      guarded {
+                          if (api.quotes(listOf(u))[u] == null) { message = "找不到代號 $u"; return@guarded }
+                          watchlist.add(u)
+                          store.watchlist = watchlist.joinToString(",")
+                          refreshWatch()
+                      }
+                  }
+              }
+
+              fun removeWatch(s: String) {
+                  watchlist.remove(s)
+                  store.watchlist = watchlist.joinToString(",")
+              }
+
+              // =============== settings ===============
+
+              fun updateTradingEnabled(v: Boolean) { tradingEnabled = v; store.tradingEnabled = v }
+              fun updateRedUp(v: Boolean) { redUp = v; store.redUp = v }
+              fun chooseAccount(hash: String) {
+                  store.accountHash = hash
+                  viewModelScope.launch { guarded { refreshAccount() } }
+              }
+              val accountHash: String? get() = store.accountHash
+
+              // =============== orders ===============
+
+              fun submitOrder(buy: Boolean, qty: Int, limit: Double?, extended: Boolean, tp: Double?, sl: Double?) {
+                  val hash = store.accountHash
+                  if (hash == null) { message = "尚未取得帳戶"; return }
+                  if (!tradingEnabled) { message = "下單功能未啟用"; return }
+                  val json = OrderBuilder.build(symbol, buy, qty, limit, extended, tp, sl)
+                  viewModelScope.launch {
+                      busy = true
+                      guarded {
+                          val id = api.placeOrder(hash, json)
+                          message = "委託已送出（#$id）"
+                          refreshAccount()
+                      }
+                      busy = false
+                  }
+              }
+
+              fun cancelOrder(id: Long) {
+                  val hash = store.accountHash ?: return
+                  viewModelScope.launch {
+                      guarded {
+                          api.cancelOrder(hash, id)
+                          message = "已送出取消 #$id"
+                          refreshAccount()
+                      }
+                  }
+              }
+
+              fun refreshOrdersNow() {
+                  viewModelScope.launch { guarded { refreshAccount() } }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/MainActivity.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/MainActivity.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import android.graphics.Color as AColor
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.SystemBarStyle
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.activity.viewModels
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.navigationBarsPadding
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.statusBarsPadding
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.SnackbarHost
+          import androidx.compose.material3.SnackbarHostState
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.CompositionLocalProvider
+          import androidx.compose.runtime.LaunchedEffect
+          import androidx.compose.runtime.remember
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import app.schwabtrader.ui.AppTheme
+          import app.schwabtrader.ui.C
+          import app.schwabtrader.ui.HomeScreen
+          import app.schwabtrader.ui.LocalUpDown
+          import app.schwabtrader.ui.LoginScreen
+          import app.schwabtrader.ui.MarketScreen
+          import app.schwabtrader.ui.PortfolioScreen
+          import app.schwabtrader.ui.SettingsScreen
+          import app.schwabtrader.ui.TradeScreen
+          import app.schwabtrader.ui.WebLoginScreen
+
+          class MainActivity : ComponentActivity() {
+              private val vm: AppVM by viewModels()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  enableEdgeToEdge(
+                      statusBarStyle = SystemBarStyle.dark(AColor.TRANSPARENT),
+                      navigationBarStyle = SystemBarStyle.dark(AColor.TRANSPARENT),
+                  )
+                  setContent { AppRoot(vm) }
+              }
+
+              override fun onStart() { super.onStart(); vm.setForeground(true) }
+              override fun onStop() { super.onStop(); vm.setForeground(false) }
+          }
+
+          @Composable
+          private fun AppRoot(vm: AppVM) {
+              val ud = if (vm.redUp) Pair(C.red, C.green) else Pair(C.green, C.red)
+              AppTheme {
+                  CompositionLocalProvider(LocalUpDown provides ud) {
+                      val snack = remember { SnackbarHostState() }
+                      LaunchedEffect(vm.message) {
+                          vm.message?.let { snack.showSnackbar(it); vm.message = null }
+                      }
+                      Box(Modifier.fillMaxSize().background(C.bg)) {
+                          when {
+                              !vm.loggedIn && vm.inWebLogin -> WebLoginScreen(vm)
+                              !vm.loggedIn -> LoginScreen(vm)
+                              vm.showSettings -> SettingsScreen(vm)
+                              else -> MainScaffold(vm)
+                          }
+                          SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 72.dp))
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun MainScaffold(vm: AppVM) {
+              Column(Modifier.fillMaxSize()) {
+                  Box(Modifier.weight(1f).fillMaxWidth().statusBarsPadding()) {
+                      when (vm.tab) {
+                          Tab.HOME -> HomeScreen(vm)
+                          Tab.MARKET -> MarketScreen(vm)
+                          Tab.TRADE -> TradeScreen(vm)
+                          Tab.PORTFOLIO -> PortfolioScreen(vm)
+                      }
+                  }
+                  Row(Modifier.fillMaxWidth().background(C.card).navigationBarsPadding()) {
+                      for (t in Tab.entries) {
+                          val sel = vm.tab == t
+                          Column(
+                              Modifier.weight(1f).clickable { vm.selectTab(t) }.padding(vertical = 10.dp),
+                              horizontalAlignment = Alignment.CenterHorizontally,
+                          ) {
+                              Text(
+                                  t.label, fontSize = 14.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                  color = if (sel) C.text else C.sub,
+                                  modifier = Modifier.background(if (sel) C.card2 else C.card, RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 6.dp),
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/Models.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/Models.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import org.json.JSONObject
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          data class Quote(
+              val symbol: String,
+              val desc: String = "",
+              val last: Double = 0.0,
+              val bid: Double = 0.0,
+              val ask: Double = 0.0,
+              val bidSize: Double = 0.0,
+              val askSize: Double = 0.0,
+              val high: Double = 0.0,
+              val low: Double = 0.0,
+              val open: Double = 0.0,
+              val close: Double = 0.0,
+              val volume: Double = 0.0,
+              val change: Double = 0.0,
+              val changePct: Double = 0.0,
+          )
+
+          data class Candle(val t: Long, val o: Double, val h: Double, val lo: Double, val c: Double, val v: Double)
+          data class BookLevel(val price: Double, val size: Double)
+          data class Position(
+              val symbol: String, val desc: String, val qty: Double, val avg: Double,
+              val value: Double, val pl: Double, val dayPl: Double, val dayPlPct: Double,
+          )
+          data class Balances(val liquidation: Double, val available: Double, val cash: Double)
+          data class OrderInfo(
+              val id: Long, val symbol: String, val instruction: String, val qty: Double, val filled: Double,
+              val type: String, val price: Double?, val status: String, val time: String, val cancelable: Boolean,
+          )
+          data class Acct(val number: String, val hash: String)
+          data class StreamerInfo(val url: String, val customerId: String, val correlId: String, val channel: String, val functionId: String)
+
+          enum class Tab(val label: String) { HOME("主頁"), MARKET("市場"), TRADE("交易"), PORTFOLIO("投資組合") }
+          enum class TradeSub { ORDER, ORDERS }
+
+          enum class TF(val label: String, val periodType: String, val period: Int, val freqType: String, val freq: Int, val intraday: Boolean) {
+              M1("1分", "day", 2, "minute", 1, true),
+              M5("5分", "day", 5, "minute", 5, true),
+              M15("15分", "day", 10, "minute", 15, true),
+              M30("30分", "day", 10, "minute", 30, true),
+              D1("日", "year", 1, "daily", 1, false),
+              W1("週", "year", 5, "weekly", 1, false),
+              MO("月", "year", 10, "monthly", 1, false),
+          }
+
+          fun JSONObject.d(key: String): Double = if (has(key) && !isNull(key)) optDouble(key, 0.0) else 0.0
+
+          fun fmtPrice(p: Double): String = if (kotlin.math.abs(p) >= 1.0 || p == 0.0) String.format(Locale.US, "%.2f", p) else String.format(Locale.US, "%.4f", p)
+          fun fmtMoney(v: Double): String = String.format(Locale.US, "%,.2f", v)
+          fun fmtPct(v: Double): String = String.format(Locale.US, "%+.2f%%", v)
+          fun fmtSigned(v: Double): String = String.format(Locale.US, "%+,.2f", v)
+          fun fmtQty(v: Double): String = if (v == Math.floor(v)) String.format(Locale.US, "%,.0f", v) else String.format(Locale.US, "%,.2f", v)
+          fun fmtVol(v: Double): String = when {
+              v >= 1e8 -> String.format(Locale.US, "%.2f億", v / 1e8)
+              v >= 1e4 -> String.format(Locale.US, "%.1f萬", v / 1e4)
+              else -> String.format(Locale.US, "%.0f", v)
+          }
+
+          fun fmtOrderTime(iso: String): String = try {
+              val d: Date = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).parse(iso)!!
+              SimpleDateFormat("MM/dd HH:mm", Locale.US).format(d)
+          } catch (e: Exception) {
+              iso.take(16).replace('T', ' ')
+          }
+
+          fun parseQuote(sym: String, o: JSONObject): Quote? {
+              val q = o.optJSONObject("quote") ?: return null
+              val ref = o.optJSONObject("reference")
+              val last = q.d("lastPrice").let { if (it > 0) it else q.d("mark") }
+              return Quote(
+                  symbol = o.optString("symbol", sym),
+                  desc = ref?.optString("description").orEmpty(),
+                  last = last,
+                  bid = q.d("bidPrice"), ask = q.d("askPrice"),
+                  bidSize = q.d("bidSize"), askSize = q.d("askSize"),
+                  high = q.d("highPrice"), low = q.d("lowPrice"),
+                  open = q.d("openPrice"), close = q.d("closePrice"),
+                  volume = q.d("totalVolume"),
+                  change = q.d("netChange"), changePct = q.d("netPercentChange"),
+              )
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/SchwabApi.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/SchwabApi.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import android.util.Base64
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.sync.Mutex
+          import kotlinx.coroutines.sync.withLock
+          import kotlinx.coroutines.withContext
+          import okhttp3.FormBody
+          import okhttp3.HttpUrl.Companion.toHttpUrl
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.URLDecoder
+          import java.net.URLEncoder
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.TimeZone
+          import java.util.concurrent.TimeUnit
+
+          class AuthExpired : Exception("授權已過期")
+          class ApiError(val code: Int, body: String) : Exception(describe(code, body)) {
+              companion object {
+                  fun describe(code: Int, body: String): String {
+                      val detail = try {
+                          val j = JSONObject(body)
+                          val parts = mutableListOf<String>()
+                          j.optString("message").takeIf { it.isNotEmpty() }?.let { parts += it }
+                          j.optJSONArray("errors")?.let { a -> for (i in 0 until a.length()) parts += a.opt(i).toString() }
+                          j.optString("error_description").takeIf { it.isNotEmpty() }?.let { parts += it }
+                          parts.joinToString("；").ifEmpty { body.take(200) }
+                      } catch (e: Exception) {
+                          body.take(200)
+                      }
+                      return "HTTP $code：$detail"
+                  }
+              }
+          }
+
+          class SchwabApi(private val store: Store) {
+              private val base = "https://api.schwabapi.com"
+              private val http = OkHttpClient.Builder()
+                  .connectTimeout(10, TimeUnit.SECONDS)
+                  .readTimeout(20, TimeUnit.SECONDS)
+                  .build()
+              private val refreshLock = Mutex()
+              @Volatile private var access: String? = null
+              @Volatile private var accessExp = 0L
+
+              private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+              fun authorizeUrl(): String =
+                  "$base/v1/oauth/authorize?client_id=${enc(store.appKey)}&redirect_uri=${enc(store.callback)}"
+
+              private fun basic(): String =
+                  "Basic " + Base64.encodeToString("${store.appKey}:${store.appSecret}".toByteArray(), Base64.NO_WRAP)
+
+              private suspend fun tokenCall(form: FormBody): JSONObject = withContext(Dispatchers.IO) {
+                  val req = Request.Builder().url("$base/v1/oauth/token")
+                      .header("Authorization", basic())
+                      .post(form).build()
+                  http.newCall(req).execute().use { r ->
+                      val body = r.body?.string().orEmpty()
+                      if (!r.isSuccessful) throw ApiError(r.code, body)
+                      JSONObject(body)
+                  }
+              }
+
+              private fun saveTokens(j: JSONObject) {
+                  val now = System.currentTimeMillis()
+                  access = j.getString("access_token")
+                  accessExp = now + (j.optLong("expires_in", 1800L) - 60L) * 1000L
+                  val rt = j.optString("refresh_token")
+                  if (rt.isNotEmpty()) {
+                      store.refreshToken = rt
+                      store.refreshAt = now
+                  }
+              }
+
+              /** Accepts the full redirect URL or just the code. */
+              suspend fun exchangeCode(input: String) {
+                  var code = input.trim()
+                  val i = code.indexOf("code=")
+                  if (i >= 0) code = code.substring(i + 5).substringBefore('&')
+                  code = URLDecoder.decode(code, "UTF-8")
+                  val form = FormBody.Builder()
+                      .add("grant_type", "authorization_code")
+                      .add("code", code)
+                      .add("redirect_uri", store.callback)
+                      .build()
+                  saveTokens(tokenCall(form))
+              }
+
+              suspend fun token(): String {
+                  val a = access
+                  if (a != null && System.currentTimeMillis() < accessExp) return a
+                  return refreshLock.withLock {
+                      val again = access
+                      if (again != null && System.currentTimeMillis() < accessExp) return@withLock again
+                      val rt = store.refreshToken ?: throw AuthExpired()
+                      try {
+                          val form = FormBody.Builder().add("grant_type", "refresh_token").add("refresh_token", rt).build()
+                          saveTokens(tokenCall(form))
+                      } catch (e: ApiError) {
+                          if (e.code == 400 || e.code == 401) {
+                              store.clearLogin()
+                              access = null
+                              throw AuthExpired()
+                          }
+                          throw e
+                      }
+                      access!!
+                  }
+              }
+
+              private class Resp(val code: Int, val body: String, val location: String?)
+
+              private suspend fun request(method: String, url: String, body: String? = null): Resp {
+                  var retried = false
+                  while (true) {
+                      val t = token()
+                      val resp = withContext(Dispatchers.IO) {
+                          val b = Request.Builder().url(url)
+                              .header("Authorization", "Bearer $t")
+                              .header("Accept", "application/json")
+                          when (method) {
+                              "POST" -> b.post((body ?: "").toRequestBody("application/json".toMediaType()))
+                              "DELETE" -> b.delete()
+                              else -> b.get()
+                          }
+                          http.newCall(b.build()).execute().use { r ->
+                              Resp(r.code, r.body?.string().orEmpty(), r.header("Location"))
+                          }
+                      }
+                      if (resp.code == 401 && !retried) {
+                          retried = true
+                          access = null
+                          continue
+                      }
+                      return resp
+                  }
+              }
+
+              private suspend fun getJsonText(url: String): String {
+                  val r = request("GET", url)
+                  if (r.code !in 200..299) throw ApiError(r.code, r.body)
+                  return r.body
+              }
+
+              // ---------- market data ----------
+
+              suspend fun quotes(symbols: List<String>): Map<String, Quote> {
+                  if (symbols.isEmpty()) return emptyMap()
+                  val url = "$base/marketdata/v1/quotes".toHttpUrl().newBuilder()
+                      .addQueryParameter("symbols", symbols.joinToString(","))
+                      .addQueryParameter("fields", "quote,reference")
+                      .build().toString()
+                  val j = JSONObject(getJsonText(url))
+                  val out = LinkedHashMap<String, Quote>()
+                  for (k in j.keys()) {
+                      val o = j.optJSONObject(k) ?: continue
+                      parseQuote(k, o)?.let { out[k] = it }
+                  }
+                  return out
+              }
+
+              suspend fun history(symbol: String, tf: TF): List<Candle> {
+                  val url = "$base/marketdata/v1/pricehistory".toHttpUrl().newBuilder()
+                      .addQueryParameter("symbol", symbol)
+                      .addQueryParameter("periodType", tf.periodType)
+                      .addQueryParameter("period", tf.period.toString())
+                      .addQueryParameter("frequencyType", tf.freqType)
+                      .addQueryParameter("frequency", tf.freq.toString())
+                      .addQueryParameter("needExtendedHoursData", if (tf.intraday) "true" else "false")
+                      .build().toString()
+                  val arr = JSONObject(getJsonText(url)).optJSONArray("candles") ?: return emptyList()
+                  val out = ArrayList<Candle>(arr.length())
+                  for (i in 0 until arr.length()) {
+                      val c = arr.getJSONObject(i)
+                      out += Candle(c.optLong("datetime"), c.d("open"), c.d("high"), c.d("low"), c.d("close"), c.d("volume"))
+                  }
+                  return out
+              }
+
+              suspend fun movers(index: String, sort: String): List<String> {
+                  val url = "$base/marketdata/v1/movers".toHttpUrl().newBuilder()
+                      .addPathSegment(index)
+                      .addQueryParameter("sort", sort)
+                      .addQueryParameter("frequency", "0")
+                      .build().toString()
+                  val arr = JSONObject(getJsonText(url)).optJSONArray("screeners") ?: return emptyList()
+                  val out = ArrayList<String>()
+                  for (i in 0 until arr.length()) arr.getJSONObject(i).optString("symbol").takeIf { it.isNotEmpty() }?.let { out += it }
+                  return out
+              }
+
+              // ---------- account ----------
+
+              suspend fun accountNumbers(): List<Acct> {
+                  val arr = JSONArray(getJsonText("$base/trader/v1/accounts/accountNumbers"))
+                  return (0 until arr.length()).map {
+                      val o = arr.getJSONObject(it)
+                      Acct(o.optString("accountNumber"), o.optString("hashValue"))
+                  }
+              }
+
+              suspend fun account(hash: String): Pair<Balances, List<Position>> {
+                  val j = JSONObject(getJsonText("$base/trader/v1/accounts/$hash?fields=positions"))
+                  val sa = j.getJSONObject("securitiesAccount")
+                  val cb = sa.optJSONObject("currentBalances")
+                  val ib = sa.optJSONObject("initialBalances")
+                  val liq = cb?.d("liquidationValue").takeIf { it != null && it != 0.0 } ?: ib?.d("accountValue") ?: 0.0
+                  val avail = listOf("cashAvailableForTrading", "availableFunds", "buyingPower")
+                      .firstNotNullOfOrNull { k -> cb?.d(k)?.takeIf { it != 0.0 } } ?: 0.0
+                  val cash = cb?.d("cashBalance") ?: 0.0
+                  val pos = ArrayList<Position>()
+                  val arr = sa.optJSONArray("positions")
+                  if (arr != null) for (i in 0 until arr.length()) {
+                      val p = arr.getJSONObject(i)
+                      val ins = p.optJSONObject("instrument")
+                      val qty = p.d("longQuantity") - p.d("shortQuantity")
+                      pos += Position(
+                          symbol = ins?.optString("symbol").orEmpty(),
+                          desc = ins?.optString("description").orEmpty(),
+                          qty = qty,
+                          avg = p.d("averagePrice"),
+                          value = p.d("marketValue"),
+                          pl = p.d("longOpenProfitLoss") + p.d("shortOpenProfitLoss"),
+                          dayPl = p.d("currentDayProfitLoss"),
+                          dayPlPct = p.d("currentDayProfitLossPercentage"),
+                      )
+                  }
+                  return Balances(liq, avail, cash) to pos.sortedByDescending { kotlin.math.abs(it.value) }
+              }
+
+              suspend fun orders(hash: String): List<OrderInfo> {
+                  val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+                  val now = System.currentTimeMillis()
+                  val url = "$base/trader/v1/accounts/$hash/orders".toHttpUrl().newBuilder()
+                      .addQueryParameter("fromEnteredTime", fmt.format(Date(now - 30L * 24 * 3600 * 1000)))
+                      .addQueryParameter("toEnteredTime", fmt.format(Date(now + 24L * 3600 * 1000)))
+                      .build().toString()
+                  val arr = JSONArray(getJsonText(url))
+                  val out = ArrayList<OrderInfo>()
+                  for (i in 0 until arr.length()) {
+                      val o = arr.getJSONObject(i)
+                      val leg = o.optJSONArray("orderLegCollection")?.optJSONObject(0)
+                      out += OrderInfo(
+                          id = o.optLong("orderId"),
+                          symbol = leg?.optJSONObject("instrument")?.optString("symbol").orEmpty(),
+                          instruction = leg?.optString("instruction").orEmpty(),
+                          qty = o.d("quantity"),
+                          filled = o.d("filledQuantity"),
+                          type = o.optString("orderType"),
+                          price = if (o.has("price")) o.d("price") else null,
+                          status = o.optString("status"),
+                          time = o.optString("enteredTime"),
+                          cancelable = o.optBoolean("cancelable"),
+                      )
+                  }
+                  return out.sortedByDescending { it.time }
+              }
+
+              suspend fun placeOrder(hash: String, json: String): String {
+                  val r = request("POST", "$base/trader/v1/accounts/$hash/orders", json)
+                  if (r.code !in 200..299) throw ApiError(r.code, r.body)
+                  return r.location?.substringAfterLast('/') ?: "?"
+              }
+
+              suspend fun cancelOrder(hash: String, id: Long) {
+                  val r = request("DELETE", "$base/trader/v1/accounts/$hash/orders/$id")
+                  if (r.code !in 200..299) throw ApiError(r.code, r.body)
+              }
+
+              suspend fun streamerInfo(): StreamerInfo {
+                  val j = JSONObject(getJsonText("$base/trader/v1/userPreference"))
+                  val s = j.getJSONArray("streamerInfo").getJSONObject(0)
+                  return StreamerInfo(
+                      s.getString("streamerSocketUrl"), s.getString("schwabClientCustomerId"),
+                      s.getString("schwabClientCorrelId"), s.getString("schwabClientChannel"),
+                      s.getString("schwabClientFunctionId"),
+                  )
+              }
+          }
+
+          /** Builds Schwab order JSON. BUY orders may carry an attached take-profit / stop-loss (TRIGGER + OCO). */
+          object OrderBuilder {
+              private fun px(p: Double) = if (p >= 1.0) String.format(Locale.US, "%.2f", p) else String.format(Locale.US, "%.4f", p)
+
+              private fun leg(instruction: String, symbol: String, qty: Int) = JSONObject()
+                  .put("instruction", instruction).put("quantity", qty)
+                  .put("instrument", JSONObject().put("symbol", symbol).put("assetType", "EQUITY"))
+
+              private fun exit(type: String, symbol: String, qty: Int, price: Double): JSONObject {
+                  val o = JSONObject().put("orderType", type).put("session", "NORMAL").put("duration", "GTC")
+                      .put("orderStrategyType", "SINGLE")
+                      .put("orderLegCollection", JSONArray().put(leg("SELL", symbol, qty)))
+                  if (type == "LIMIT") o.put("price", px(price)) else o.put("stopPrice", px(price))
+                  return o
+              }
+
+              fun build(
+                  symbol: String, buy: Boolean, qty: Int, limit: Double?, extended: Boolean, tp: Double?, sl: Double?,
+              ): String {
+                  val o = JSONObject()
+                      .put("orderType", if (limit != null) "LIMIT" else "MARKET")
+                      .put("session", if (limit != null && extended) "SEAMLESS" else "NORMAL")
+                      .put("duration", "DAY")
+                      .put("orderStrategyType", "SINGLE")
+                      .put("orderLegCollection", JSONArray().put(leg(if (buy) "BUY" else "SELL", symbol, qty)))
+                  if (limit != null) o.put("price", px(limit))
+                  if (buy && (tp != null || sl != null)) {
+                      o.put("orderStrategyType", "TRIGGER")
+                      val exits = JSONArray()
+                      if (tp != null) exits.put(exit("LIMIT", symbol, qty, tp))
+                      if (sl != null) exits.put(exit("STOP", symbol, qty, sl))
+                      val child = if (exits.length() > 1)
+                          JSONObject().put("orderStrategyType", "OCO").put("childOrderStrategies", exits)
+                      else exits.getJSONObject(0)
+                      o.put("childOrderStrategies", JSONArray().put(child))
+                  }
+                  return o.toString()
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/Store.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/Store.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import android.content.Context
+          import android.security.keystore.KeyGenParameterSpec
+          import android.security.keystore.KeyProperties
+          import android.util.Base64
+          import java.security.KeyStore
+          import javax.crypto.Cipher
+          import javax.crypto.KeyGenerator
+          import javax.crypto.SecretKey
+          import javax.crypto.spec.GCMParameterSpec
+
+          /** Preferences. Secrets are AES-GCM encrypted with a non-exportable Android Keystore key. */
+          class Store(ctx: Context) {
+              private val sp = ctx.getSharedPreferences("schwab_trader", Context.MODE_PRIVATE)
+              private val alias = "schwab_trader_aes"
+
+              private fun key(): SecretKey {
+                  val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                  (ks.getKey(alias, null) as? SecretKey)?.let { return it }
+                  val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                  gen.init(
+                      KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                          .setKeySize(256)
+                          .build()
+                  )
+                  return gen.generateKey()
+              }
+
+              private fun putSecret(k: String, v: String?) {
+                  if (v == null) { sp.edit().remove(k).apply(); return }
+                  val c = Cipher.getInstance("AES/GCM/NoPadding")
+                  c.init(Cipher.ENCRYPT_MODE, key())
+                  val out = c.iv + c.doFinal(v.toByteArray(Charsets.UTF_8))
+                  sp.edit().putString(k, Base64.encodeToString(out, Base64.NO_WRAP)).apply()
+              }
+
+              private fun getSecret(k: String): String? {
+                  val s = sp.getString(k, null) ?: return null
+                  return try {
+                      val raw = Base64.decode(s, Base64.NO_WRAP)
+                      val c = Cipher.getInstance("AES/GCM/NoPadding")
+                      c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, raw, 0, 12))
+                      String(c.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8)
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              var appKey: String
+                  get() = sp.getString("appKey", "") ?: ""
+                  set(v) { sp.edit().putString("appKey", v).apply() }
+              var appSecret: String
+                  get() = getSecret("appSecret") ?: ""
+                  set(v) = putSecret("appSecret", v)
+              var callback: String
+                  get() = sp.getString("callback", "https://127.0.0.1") ?: "https://127.0.0.1"
+                  set(v) { sp.edit().putString("callback", v).apply() }
+              var refreshToken: String?
+                  get() = getSecret("refreshToken")
+                  set(v) = putSecret("refreshToken", v)
+              var refreshAt: Long
+                  get() = sp.getLong("refreshAt", 0L)
+                  set(v) { sp.edit().putLong("refreshAt", v).apply() }
+              var accountHash: String?
+                  get() = sp.getString("accountHash", null)
+                  set(v) { sp.edit().putString("accountHash", v).apply() }
+              var tradingEnabled: Boolean
+                  get() = sp.getBoolean("tradingEnabled", false)
+                  set(v) { sp.edit().putBoolean("tradingEnabled", v).apply() }
+              var redUp: Boolean
+                  get() = sp.getBoolean("redUp", false)
+                  set(v) { sp.edit().putBoolean("redUp", v).apply() }
+              var watchlist: String
+                  get() = sp.getString("watchlist", "NVDA,AAPL,MSFT,TSLA,AMZN,SPY,QQQ") ?: ""
+                  set(v) { sp.edit().putString("watchlist", v).apply() }
+              var lastSymbol: String
+                  get() = sp.getString("lastSymbol", "NVDA") ?: "NVDA"
+                  set(v) { sp.edit().putString("lastSymbol", v).apply() }
+
+              fun clearLogin() {
+                  refreshToken = null
+                  refreshAt = 0L
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/Streamer.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/Streamer.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.isActive
+          import kotlinx.coroutines.launch
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.Response
+          import okhttp3.WebSocket
+          import okhttp3.WebSocketListener
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.concurrent.TimeUnit
+
+          /** Schwab streamer (WebSocket): Level 1 equity quotes plus Level 2 books when the account is entitled. */
+          class Streamer(
+              private val api: SchwabApi,
+              private val scope: CoroutineScope,
+              private val listener: Listener,
+          ) {
+              interface Listener {
+                  fun onL1(symbol: String, fields: JSONObject)
+                  fun onBook(symbol: String, bids: List<BookLevel>, asks: List<BookLevel>)
+                  fun onStatus(connected: Boolean)
+              }
+
+              private val http = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build()
+              private var ws: WebSocket? = null
+              private var job: Job? = null
+              private var info: StreamerInfo? = null
+              @Volatile private var symbol = ""
+              @Volatile private var loggedIn = false
+              @Volatile private var lastMsg = 0L
+              @Volatile private var backoff = 2000L
+              private var reqId = 1
+
+              fun start(sym: String) {
+                  symbol = sym
+                  if (job?.isActive == true) {
+                      if (loggedIn) subscribe()
+                      return
+                  }
+                  job = scope.launch { runLoop() }
+              }
+
+              fun setSymbol(sym: String) {
+                  symbol = sym
+                  if (loggedIn) subscribe()
+              }
+
+              fun stop() {
+                  job?.cancel()
+                  job = null
+                  ws?.cancel()
+                  ws = null
+                  loggedIn = false
+                  listener.onStatus(false)
+              }
+
+              private suspend fun runLoop() {
+                  while (scope.isActive) {
+                      try {
+                          val i = info ?: api.streamerInfo().also { info = it }
+                          val token = api.token()
+                          connect(i, token)
+                          lastMsg = System.currentTimeMillis()
+                          while (ws != null && System.currentTimeMillis() - lastMsg < 45_000L) delay(5_000L)
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: AuthExpired) {
+                          listener.onStatus(false)
+                          return
+                      } catch (e: Exception) {
+                          // fall through to reconnect
+                      }
+                      ws?.cancel()
+                      ws = null
+                      loggedIn = false
+                      listener.onStatus(false)
+                      delay(backoff)
+                      backoff = (backoff * 2).coerceAtMost(30_000L)
+                  }
+              }
+
+              private fun connect(i: StreamerInfo, token: String) {
+                  val req = Request.Builder().url(i.url).build()
+                  ws = http.newWebSocket(req, object : WebSocketListener() {
+                      override fun onOpen(webSocket: WebSocket, response: Response) {
+                          val p = JSONObject()
+                              .put("Authorization", token)
+                              .put("SchwabClientChannel", i.channel)
+                              .put("SchwabClientFunctionId", i.functionId)
+                          send(webSocket, "ADMIN", "LOGIN", p)
+                      }
+
+                      override fun onMessage(webSocket: WebSocket, text: String) {
+                          handle(text)
+                      }
+
+                      override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                          if (ws === webSocket) ws = null
+                      }
+
+                      override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                          if (ws === webSocket) ws = null
+                      }
+                  })
+              }
+
+              private fun send(w: WebSocket, service: String, command: String, params: JSONObject) {
+                  val i = info ?: return
+                  val r = JSONObject()
+                      .put("service", service)
+                      .put("requestid", (reqId++).toString())
+                      .put("command", command)
+                      .put("SchwabClientCustomerId", i.customerId)
+                      .put("SchwabClientCorrelId", i.correlId)
+                      .put("parameters", params)
+                  w.send(JSONObject().put("requests", JSONArray().put(r)).toString())
+              }
+
+              private fun subscribe() {
+                  val w = ws ?: return
+                  val s = symbol
+                  if (s.isEmpty()) return
+                  send(w, "LEVELONE_EQUITIES", "SUBS", JSONObject().put("keys", s).put("fields", "0,1,2,3,4,5,8,10,11,12,17,18,42"))
+                  for (svc in listOf("NASDAQ_BOOK", "NYSE_BOOK")) {
+                      send(w, svc, "SUBS", JSONObject().put("keys", s).put("fields", "0,1,2,3"))
+                  }
+              }
+
+              private fun handle(text: String) {
+                  lastMsg = System.currentTimeMillis()
+                  val j = try { JSONObject(text) } catch (e: Exception) { return }
+
+                  j.optJSONArray("response")?.let { arr ->
+                      for (i in 0 until arr.length()) {
+                          val r = arr.optJSONObject(i) ?: continue
+                          if (r.optString("service") == "ADMIN" && r.optString("command") == "LOGIN") {
+                              if (r.optJSONObject("content")?.optInt("code", -1) == 0) {
+                                  loggedIn = true
+                                  backoff = 2000L
+                                  listener.onStatus(true)
+                                  subscribe()
+                              } else {
+                                  ws?.cancel()
+                              }
+                          }
+                      }
+                  }
+
+                  j.optJSONArray("data")?.let { arr ->
+                      for (i in 0 until arr.length()) {
+                          val d = arr.optJSONObject(i) ?: continue
+                          val service = d.optString("service")
+                          val content = d.optJSONArray("content") ?: continue
+                          for (k in 0 until content.length()) {
+                              val c = content.optJSONObject(k) ?: continue
+                              val key = c.optString("key")
+                              when (service) {
+                                  "LEVELONE_EQUITIES" -> listener.onL1(key, c)
+                                  "NASDAQ_BOOK", "NYSE_BOOK" -> {
+                                      val bids = parseBook(c.optJSONArray("2"))
+                                      val asks = parseBook(c.optJSONArray("3"))
+                                      if (bids.isNotEmpty() || asks.isNotEmpty()) listener.onBook(key, bids, asks)
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private fun parseBook(a: JSONArray?): List<BookLevel> {
+                  if (a == null) return emptyList()
+                  val out = ArrayList<BookLevel>(a.length())
+                  for (i in 0 until a.length()) {
+                      val o = a.optJSONObject(i) ?: continue
+                      val p = o.d("0")
+                      if (p > 0) out += BookLevel(p, o.d("1"))
+                  }
+                  return out
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/CandleChart.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/ui/CandleChart.kt' <<'__EOF__'
+          package app.schwabtrader.ui
+
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.gestures.detectTransformGestures
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableFloatStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.geometry.CornerRadius
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.geometry.Size
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.PathEffect
+          import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.text.TextStyle
+          import androidx.compose.ui.text.drawText
+          import androidx.compose.ui.text.rememberTextMeasurer
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import app.schwabtrader.Candle
+          import app.schwabtrader.TF
+          import app.schwabtrader.fmtPrice
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.max
+          import kotlin.math.min
+
+          @Composable
+          fun CandleChart(candles: List<Candle>, last: Double, tf: TF, modifier: Modifier = Modifier) {
+              val ud = LocalUpDown.current
+              val measurer = rememberTextMeasurer()
+              // number of visible candles and how many candles the view is scrolled back from the newest
+              var visible by remember { mutableFloatStateOf(60f) }
+              var back by remember { mutableFloatStateOf(0f) }
+              val timeFmt = remember(tf) { SimpleDateFormat(if (tf.intraday) "MM/dd HH:mm" else "yy/MM/dd", Locale.US) }
+              val labelStyle = TextStyle(color = C.sub, fontSize = 10.sp)
+
+              Canvas(
+                  modifier.pointerInput(candles.size) {
+                      detectTransformGestures { _, pan, zoom, _ ->
+                          visible = (visible / zoom).coerceIn(15f, 200f)
+                          val perCandle = size.width / visible
+                          back = (back + pan.x / perCandle).coerceIn(0f, max(0, candles.size - 15).toFloat())
+                      }
+                  },
+              ) {
+                  if (candles.isEmpty()) {
+                      drawText(measurer, "載入中…", Offset(size.width / 2 - 24.dp.toPx(), size.height / 2), labelStyle.copy(fontSize = 12.sp))
+                      return@Canvas
+                  }
+                  val axisW = 54.dp.toPx()
+                  val bottomH = 20.dp.toPx()
+                  val plotW = size.width - axisW
+                  val plotH = size.height - bottomH
+
+                  val end = (candles.size - back.toInt()).coerceIn(1, candles.size)
+                  val start = max(0, end - visible.toInt())
+                  val slice = candles.subList(start, end)
+                  val n = slice.size
+                  val cw = plotW / max(visible, n.toFloat())
+
+                  var hi = slice.maxOf { it.h }
+                  var lo = slice.minOf { it.lo }
+                  if (end == candles.size && last > 0) { hi = max(hi, last); lo = min(lo, last) }
+                  if (hi == lo) { hi += 1.0; lo -= 1.0 }
+                  val pad = (hi - lo) * 0.08
+                  hi += pad; lo -= pad
+                  fun y(p: Double) = (plotH * (1 - (p - lo) / (hi - lo))).toFloat()
+
+                  // grid + price labels
+                  for (i in 0..3) {
+                      val p = hi - (hi - lo) * i / 3.0
+                      val yy = y(p)
+                      drawLine(C.border, Offset(0f, yy), Offset(plotW, yy), 1f)
+                      drawText(measurer, fmtPrice(p), Offset(plotW + 4.dp.toPx(), yy - 6.dp.toPx()), labelStyle)
+                  }
+
+                  // time labels
+                  for (i in 0..3) {
+                      val idx = (n - 1) * i / 3
+                      val c = slice[idx]
+                      val x = idx * cw
+                      drawText(measurer, timeFmt.format(Date(c.t)), Offset(min(x, plotW - 70.dp.toPx()), plotH + 3.dp.toPx()), labelStyle)
+                  }
+
+                  // candles
+                  for ((i, c) in slice.withIndex()) {
+                      val color: Color = if (c.c >= c.o) ud.first else ud.second
+                      val cx = i * cw + cw / 2
+                      drawLine(color, Offset(cx, y(c.h)), Offset(cx, y(c.lo)), 1.2f)
+                      val top = y(max(c.o, c.c))
+                      val h = max(1f, y(min(c.o, c.c)) - top)
+                      drawRoundRect(color, Offset(cx - cw * 0.35f, top), Size(cw * 0.7f, h), CornerRadius(1f, 1f))
+                  }
+
+                  // last price line + tag
+                  if (last > 0 && end == candles.size) {
+                      val yy = y(last)
+                      val col = if (slice.last().c >= slice.last().o) ud.first else ud.second
+                      drawLine(col, Offset(0f, yy), Offset(plotW, yy), 1.2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 6f)))
+                      drawRoundRect(col, Offset(plotW + 2.dp.toPx(), yy - 8.dp.toPx()), Size(axisW - 2.dp.toPx(), 16.dp.toPx()), CornerRadius(3f, 3f))
+                      drawText(measurer, fmtPrice(last), Offset(plotW + 5.dp.toPx(), yy - 6.dp.toPx()), labelStyle.copy(color = Color.White))
+                  }
+                  drawLine(C.border, Offset(plotW, 0f), Offset(plotW, plotH), 1f)
+                  drawLine(C.border, Offset(0f, plotH), Offset(plotW, plotH), 1f)
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/LoginScreens.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/ui/LoginScreens.kt' <<'__EOF__'
+          package app.schwabtrader.ui
+
+          import android.annotation.SuppressLint
+          import android.content.Intent
+          import android.net.Uri
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.compose.BackHandler
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.imePadding
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.statusBarsPadding
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.OutlinedButton
+          import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import app.schwabtrader.AppVM
+
+          @Composable
+          fun LoginScreen(vm: AppVM) {
+              var key by remember { mutableStateOf(vm.store.appKey) }
+              var secret by remember { mutableStateOf(vm.store.appSecret) }
+              var cb by remember { mutableStateOf(vm.store.callback) }
+              Column(
+                  Modifier.fillMaxSize().statusBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                  Text("Schwab Trader", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                  Text("使用嘉信 Trader API。請先在 developer.schwab.com 建立 App，取得 App Key 與 Secret，並把下方的 Callback URL 設為相同值。", color = C.sub, fontSize = 13.sp)
+                  OutlinedTextField(key, { key = it }, label = { Text("App Key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                  OutlinedTextField(
+                      secret, { secret = it }, label = { Text("App Secret") }, singleLine = true,
+                      visualTransformation = PasswordVisualTransformation(),
+                      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(),
+                  )
+                  OutlinedTextField(cb, { cb = it }, label = { Text("Callback URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                  Text("Secret 以 Android Keystore 加密保存在本機，不會寫進 APK。", color = C.sub, fontSize = 12.sp)
+                  Button(
+                      onClick = { vm.startWebLogin(key, secret, cb) },
+                      enabled = key.isNotBlank() && secret.isNotBlank(),
+                      modifier = Modifier.fillMaxWidth(),
+                  ) { Text("前往嘉信登入授權") }
+              }
+          }
+
+          @SuppressLint("SetJavaScriptEnabled")
+          @Composable
+          fun WebLoginScreen(vm: AppVM) {
+              BackHandler { vm.inWebLogin = false }
+              val ctx = LocalContext.current
+              var paste by remember { mutableStateOf("") }
+              Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
+                  AndroidView(
+                      modifier = Modifier.weight(1f).fillMaxWidth(),
+                      factory = { c ->
+                          WebView(c).apply {
+                              settings.javaScriptEnabled = true
+                              settings.domStorageEnabled = true
+                              webViewClient = object : WebViewClient() {
+                                  override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                      val u = request.url.toString()
+                                      return if (u.startsWith(vm.store.callback)) { vm.completeLogin(u); true } else false
+                                  }
+                              }
+                              loadUrl(vm.api.authorizeUrl())
+                          }
+                      },
+                      onRelease = { it.destroy() },
+                  )
+                  Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Text("若頁面登入後沒有自動返回，請把網址列中的完整網址（含 code=）貼到下方。", color = C.sub, fontSize = 12.sp)
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          OutlinedTextField(paste, { paste = it }, singleLine = true, modifier = Modifier.weight(1f), placeholder = { Text("貼上網址或 code") })
+                          Button(onClick = { vm.completeLogin(paste) }, enabled = paste.isNotBlank() && !vm.busy) { Text("送出") }
+                      }
+                      OutlinedButton(onClick = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(vm.api.authorizeUrl()))) }, Modifier.fillMaxWidth()) {
+                          Text("改用手機瀏覽器登入")
+                      }
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/OtherScreens.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/ui/OtherScreens.kt' <<'__EOF__'
+          package app.schwabtrader.ui
+
+          import androidx.compose.foundation.ExperimentalFoundationApi
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.combinedClickable
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.width
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Settings
+          import androidx.compose.material3.AlertDialog
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.ButtonDefaults
+          import androidx.compose.material3.Icon
+          import androidx.compose.material3.OutlinedButton
+          import androidx.compose.material3.Switch
+          import androidx.compose.material3.SwitchDefaults
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import app.schwabtrader.AppVM
+          import app.schwabtrader.Quote
+          import app.schwabtrader.fmtMoney
+          import app.schwabtrader.fmtPct
+          import app.schwabtrader.fmtPrice
+          import app.schwabtrader.fmtQty
+          import app.schwabtrader.fmtSigned
+          import app.schwabtrader.fmtVol
+          import java.util.Locale
+
+          @OptIn(ExperimentalFoundationApi::class)
+          @Composable
+          private fun QuoteRow(q: Quote, onClick: () -> Unit, onLong: (() -> Unit)? = null) {
+              val ud = LocalUpDown.current
+              Row(
+                  Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLong).padding(horizontal = 16.dp, vertical = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+              ) {
+                  Column(Modifier.weight(1f)) {
+                      Text(q.symbol, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                      Text(q.desc, color = C.sub, fontSize = 12.sp, maxLines = 1)
+                  }
+                  Column(horizontalAlignment = Alignment.End) {
+                      Text(fmtPrice(q.last), fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                      Text(
+                          fmtPct(q.changePct), color = Color.White, fontSize = 12.sp,
+                          modifier = Modifier.background(pnlColor(q.changePct, ud).let { if (q.changePct == 0.0) C.card2 else it }, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          fun HomeScreen(vm: AppVM) {
+              var add by remember { mutableStateOf(false) }
+              var remove by remember { mutableStateOf<String?>(null) }
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Text("大盤", Modifier.padding(16.dp, 12.dp, 16.dp, 4.dp), fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                  Row(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      for (s in vm.indexSymbols) {
+                          val q = vm.watchQuotes[s]
+                          val ud = LocalUpDown.current
+                          CardBox(Modifier.weight(1f)) {
+                              Text(s.removePrefix("$"), color = C.sub, fontSize = 12.sp)
+                              Text(if (q != null) fmtMoney(q.last) else "--", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                              Text(if (q != null) fmtPct(q.changePct) else "", color = pnlColor(q?.changePct ?: 0.0, ud), fontSize = 12.sp)
+                          }
+                      }
+                  }
+                  Row(Modifier.fillMaxWidth().padding(16.dp, 16.dp, 8.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text("自選", fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      TextButton(onClick = { add = true }) { Text("＋ 新增") }
+                  }
+                  Text("點選進入交易，長按移除", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                  for (s in vm.watchlist) {
+                      val q = vm.watchQuotes[s] ?: Quote(s)
+                      QuoteRow(q, onClick = { vm.openSymbol(s) }, onLong = { remove = s })
+                  }
+                  Spacer(Modifier.height(24.dp))
+              }
+              if (add) SymbolDialog("新增自選", "例如 TSLA", onDismiss = { add = false }) { vm.addWatch(it); add = false }
+              remove?.let { s ->
+                  AlertDialog(
+                      onDismissRequest = { remove = null }, containerColor = C.card,
+                      title = { Text("移除 $s？") },
+                      confirmButton = { TextButton(onClick = { vm.removeWatch(s); remove = null }) { Text("移除") } },
+                      dismissButton = { TextButton(onClick = { remove = null }) { Text("取消") } },
+                  )
+              }
+          }
+
+          @Composable
+          fun MarketScreen(vm: AppVM) {
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Text("市場排行", Modifier.padding(16.dp, 12.dp, 16.dp, 4.dp), fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                  Row(Modifier.padding(horizontal = 6.dp)) {
+                      for ((label, sym) in listOf("S&P 500" to "\$SPX", "道瓊" to "\$DJI", "那斯達克" to "\$COMPX")) Pill(label, vm.moverIndex == sym) { vm.setMover(sym, vm.moverUp) }
+                  }
+                  Row(Modifier.padding(horizontal = 6.dp)) {
+                      Pill("漲幅榜", vm.moverUp) { vm.setMover(vm.moverIndex, true) }
+                      Pill("跌幅榜", !vm.moverUp) { vm.setMover(vm.moverIndex, false) }
+                  }
+                  if (vm.movers.isEmpty()) Text("載入中…（盤後可能無資料）", color = C.sub, modifier = Modifier.padding(16.dp))
+                  for (q in vm.movers) QuoteRow(q, onClick = { vm.openSymbol(q.symbol) })
+                  Spacer(Modifier.height(24.dp))
+              }
+          }
+
+          @Composable
+          fun PortfolioScreen(vm: AppVM) {
+              val ud = LocalUpDown.current
+              val b = vm.balances
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("投資組合", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      Icon(Icons.Filled.Settings, "設定", tint = C.sub, modifier = Modifier.clickable { vm.showSettings = true }.padding(8.dp))
+                  }
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Text("帳戶淨值 USD", color = C.sub, fontSize = 12.sp)
+                      Text(if (b != null) fmtMoney(b.liquidation) else "--", fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                      Row(Modifier.padding(top = 8.dp)) {
+                          Column(Modifier.weight(1f)) { Text("可用資金", color = C.sub, fontSize = 12.sp); Text(if (b != null) fmtMoney(b.available) else "--") }
+                          Column(Modifier.weight(1f)) { Text("現金", color = C.sub, fontSize = 12.sp); Text(if (b != null) fmtMoney(b.cash) else "--") }
+                          val dayTotal = vm.positions.sumOf { it.dayPl }
+                          Column(Modifier.weight(1f)) { Text("今日損益", color = C.sub, fontSize = 12.sp); Text(fmtSigned(dayTotal), color = pnlColor(dayTotal, ud)) }
+                      }
+                  }
+                  Text("持倉", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                  if (vm.positions.isEmpty()) Text("沒有持倉", color = C.sub)
+                  for (p in vm.positions) {
+                      CardBox(Modifier.fillMaxWidth().clickable { vm.openSymbol(p.symbol) }) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Column(Modifier.weight(1f)) {
+                                  Text(p.symbol, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                  Text("${fmtQty(p.qty)} 股 ・ 均價 ${fmtPrice(p.avg)}", color = C.sub, fontSize = 12.sp)
+                              }
+                              Column(horizontalAlignment = Alignment.End) {
+                                  Text(fmtMoney(p.value), fontWeight = FontWeight.Medium)
+                                  Text("${fmtSigned(p.pl)}", color = pnlColor(p.pl, ud), fontSize = 13.sp)
+                                  Text("今日 ${String.format(Locale.US, "%+.2f%%", p.dayPlPct)}", color = pnlColor(p.dayPl, ud), fontSize = 11.sp)
+                              }
+                          }
+                      }
+                  }
+                  Spacer(Modifier.height(16.dp))
+              }
+          }
+
+          @Composable
+          fun SettingsScreen(vm: AppVM) {
+              var confirmTrade by remember { mutableStateOf(false) }
+              val days = vm.refreshDaysLeft
+              Column(Modifier.fillMaxSize().background(C.bg).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("設定", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      TextButton(onClick = { vm.showSettings = false }) { Text("完成") }
+                  }
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Column(Modifier.weight(1f)) {
+                              Text("啟用下單功能", fontWeight = FontWeight.Medium)
+                              Text("預設關閉（僅看盤）。開啟後每筆委託仍需二次確認。", color = C.sub, fontSize = 12.sp)
+                          }
+                          Switch(vm.tradingEnabled, { if (it) confirmTrade = true else vm.updateTradingEnabled(false) }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
+                      }
+                  }
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Column(Modifier.weight(1f)) {
+                              Text("紅漲綠跌", fontWeight = FontWeight.Medium)
+                              Text("關閉為綠漲紅跌（與參考截圖相同）", color = C.sub, fontSize = 12.sp)
+                          }
+                          Switch(vm.redUp, { vm.updateRedUp(it) }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
+                      }
+                  }
+                  if (vm.accounts.size > 1) CardBox(Modifier.fillMaxWidth()) {
+                      Text("交易帳戶", fontWeight = FontWeight.Medium)
+                      for (a in vm.accounts) {
+                          Row(Modifier.fillMaxWidth().clickable { vm.chooseAccount(a.hash) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                              Text("****" + a.number.takeLast(4), modifier = Modifier.weight(1f))
+                              if (a.hash == vm.accountHash) Text("使用中", color = C.green, fontSize = 12.sp)
+                          }
+                      }
+                  }
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Text("授權狀態", fontWeight = FontWeight.Medium)
+                      Text(
+                          if (days > 0) "Refresh token 約剩 ${String.format(Locale.US, "%.1f", days)} 天，到期後需重新登入。" else "授權已到期或尚未登入。",
+                          color = if (days in 0.0..1.0) C.red else C.sub, fontSize = 13.sp,
+                      )
+                  }
+                  OutlinedButton(onClick = { vm.logout() }, Modifier.fillMaxWidth()) { Text("登出並清除授權", color = C.red) }
+              }
+              if (confirmTrade) {
+                  AlertDialog(
+                      onDismissRequest = { confirmTrade = false }, containerColor = C.card,
+                      title = { Text("啟用下單？") },
+                      text = { Text("啟用後，這個 App 可以用你的嘉信帳戶送出真實委託。請確認你了解風險，並自行對每筆委託負責。") },
+                      confirmButton = { TextButton(onClick = { vm.updateTradingEnabled(true); confirmTrade = false }) { Text("我了解，啟用") } },
+                      dismissButton = { TextButton(onClick = { confirmTrade = false }) { Text("取消") } },
+                  )
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/Theme.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/ui/Theme.kt' <<'__EOF__'
+          package app.schwabtrader.ui
+
+          import androidx.compose.foundation.BorderStroke
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.PaddingValues
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.OutlinedTextFieldDefaults
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.compositionLocalOf
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.text.TextStyle
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+
+          object C {
+              val bg = Color(0xFF0B0B0F)
+              val card = Color(0xFF16161B)
+              val card2 = Color(0xFF1E1E25)
+              val border = Color(0xFF2B2B34)
+              val text = Color(0xFFEDEDF0)
+              val sub = Color(0xFF8C8C98)
+              val green = Color(0xFF2EBD85)
+              val red = Color(0xFFF6465D)
+              val buyBg = Color(0xFF123B2C)
+              val sellBg = Color(0xFF45161F)
+          }
+
+          /** first = up colour, second = down colour */
+          val LocalUpDown = compositionLocalOf { Pair(C.green, C.red) }
+
+          fun pnlColor(v: Double, ud: Pair<Color, Color>): Color = when {
+              v > 0 -> ud.first
+              v < 0 -> ud.second
+              else -> C.sub
+          }
+
+          @Composable
+          fun AppTheme(content: @Composable () -> Unit) {
+              MaterialTheme(
+                  colorScheme = darkColorScheme(
+                      primary = C.green, onPrimary = Color.Black,
+                      background = C.bg, onBackground = C.text,
+                      surface = C.card, onSurface = C.text,
+                      surfaceVariant = C.card2, outline = C.border,
+                  ),
+                  content = content,
+              )
+          }
+
+          @Composable
+          fun NumField(
+              value: String,
+              onChange: (String) -> Unit,
+              label: String,
+              modifier: Modifier = Modifier,
+              decimal: Boolean = true,
+              enabled: Boolean = true,
+          ) {
+              OutlinedTextField(
+                  value = value,
+                  onValueChange = onChange,
+                  label = { Text(label, fontSize = 12.sp) },
+                  singleLine = true,
+                  enabled = enabled,
+                  textStyle = TextStyle(fontSize = 16.sp, color = C.text),
+                  keyboardOptions = KeyboardOptions(keyboardType = if (decimal) KeyboardType.Decimal else KeyboardType.Number),
+                  shape = RoundedCornerShape(12.dp),
+                  colors = OutlinedTextFieldDefaults.colors(
+                      focusedBorderColor = C.green, unfocusedBorderColor = C.border,
+                      focusedContainerColor = C.card, unfocusedContainerColor = C.card,
+                      disabledContainerColor = C.card, disabledBorderColor = C.border,
+                      focusedLabelColor = C.sub, unfocusedLabelColor = C.sub,
+                  ),
+                  modifier = modifier,
+              )
+          }
+
+          @Composable
+          fun Pill(text: String, selected: Boolean, onClick: () -> Unit) {
+              Box(
+                  Modifier
+                      .clickable(onClick = onClick)
+                      .padding(horizontal = 10.dp, vertical = 6.dp),
+                  contentAlignment = Alignment.Center,
+              ) {
+                  Text(
+                      text, fontSize = 14.sp,
+                      color = if (selected) C.text else C.sub,
+                      fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.Bold else androidx.compose.ui.text.font.FontWeight.Normal,
+                  )
+              }
+          }
+
+          @Composable
+          fun CardBox(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+              Column(
+                  modifier
+                      .background(C.card, RoundedCornerShape(14.dp))
+                      .border(BorderStroke(1.dp, C.border), RoundedCornerShape(14.dp))
+                      .padding(PaddingValues(12.dp)),
+              ) { content() }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/TradeScreen.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/ui/TradeScreen.kt' <<'__EOF__'
+          package app.schwabtrader.ui
+
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.horizontalScroll
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.layout.width
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.KeyboardArrowDown
+          import androidx.compose.material3.AlertDialog
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.ButtonDefaults
+          import androidx.compose.material3.Checkbox
+          import androidx.compose.material3.CheckboxDefaults
+          import androidx.compose.material3.DropdownMenu
+          import androidx.compose.material3.DropdownMenuItem
+          import androidx.compose.material3.Icon
+          import androidx.compose.material3.OutlinedButton
+          import androidx.compose.material3.Slider
+          import androidx.compose.material3.SliderDefaults
+          import androidx.compose.material3.Switch
+          import androidx.compose.material3.SwitchDefaults
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableFloatStateOf
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.drawBehind
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.geometry.Size
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import app.schwabtrader.AppVM
+          import app.schwabtrader.BookLevel
+          import app.schwabtrader.OrderBuilder
+          import app.schwabtrader.TF
+          import app.schwabtrader.TradeSub
+          import app.schwabtrader.fmtMoney
+          import app.schwabtrader.fmtOrderTime
+          import app.schwabtrader.fmtPct
+          import app.schwabtrader.fmtPrice
+          import app.schwabtrader.fmtQty
+          import app.schwabtrader.fmtVol
+          import kotlin.math.floor
+          import kotlin.math.max
+
+          @Composable
+          fun TradeScreen(vm: AppVM) {
+              Column(Modifier.fillMaxSize()) {
+                  Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                      TopTab("現股", vm.tradeSub == TradeSub.ORDER) { vm.tradeSub = TradeSub.ORDER }
+                      TopTab("委託單", vm.tradeSub == TradeSub.ORDERS) { vm.tradeSub = TradeSub.ORDERS; vm.refreshOrdersNow() }
+                      Spacer(Modifier.weight(1f))
+                      Box(Modifier.size(8.dp).background(if (vm.online) (if (vm.streamOn) C.green else C.sub) else C.red, RoundedCornerShape(4.dp)))
+                      Text(if (!vm.online) "離線" else if (vm.streamOn) "即時" else "輪詢", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp))
+                  }
+                  when (vm.tradeSub) {
+                      TradeSub.ORDER -> OrderPage(vm)
+                      TradeSub.ORDERS -> OrdersPage(vm)
+                  }
+              }
+          }
+
+          @Composable
+          private fun TopTab(text: String, selected: Boolean, onClick: () -> Unit) {
+              Column(Modifier.clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
+                  Text(text, fontSize = 18.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, color = if (selected) C.text else C.sub)
+                  Box(Modifier.padding(top = 4.dp).width(28.dp).height(2.dp).background(if (selected) C.text else Color.Transparent))
+              }
+          }
+
+          @Composable
+          private fun OrderPage(vm: AppVM) {
+              val ud = LocalUpDown.current
+              val q = vm.quote
+              var showSymbol by remember { mutableStateOf(false) }
+              var showChart by remember { mutableStateOf(true) }
+
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  // header
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Column(Modifier.weight(1f).clickable { showSymbol = true }) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text(vm.symbol, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                              Text("/USD", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = C.sub)
+                              Icon(Icons.Filled.KeyboardArrowDown, null, tint = C.sub)
+                          }
+                          Text(q?.desc.orEmpty(), color = C.sub, fontSize = 13.sp, maxLines = 1)
+                          Row {
+                              Text("成交量 ${fmtVol(q?.volume ?: 0.0)}", color = C.sub, fontSize = 13.sp)
+                              Spacer(Modifier.width(10.dp))
+                              Text(fmtPct(q?.changePct ?: 0.0), color = pnlColor(q?.changePct ?: 0.0, ud), fontSize = 13.sp)
+                          }
+                      }
+                      Row(Modifier.background(C.card, RoundedCornerShape(12.dp)).padding(4.dp)) {
+                          Text("圖表", Modifier.clickable { showChart = true }.background(if (showChart) C.card2 else Color.Transparent, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp), color = if (showChart) C.text else C.sub, fontSize = 13.sp)
+                          Text("下單", Modifier.clickable { showChart = false }.background(if (!showChart) C.card2 else Color.Transparent, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp), color = if (!showChart) C.text else C.sub, fontSize = 13.sp)
+                      }
+                  }
+
+                  // stats
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                      Stat("最後", q?.last, pnlColor(q?.change ?: 0.0, ud))
+                      Stat("今日最高", q?.high)
+                      Stat("今日最低", q?.low)
+                  }
+
+                  if (showChart) {
+                      Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp)) {
+                          for (t in TF.entries) Pill(t.label, vm.tf == t) { vm.setTf(t) }
+                      }
+                      CandleChart(vm.candles, q?.last ?: 0.0, vm.tf, Modifier.fillMaxWidth().height(260.dp).padding(horizontal = 8.dp))
+                  }
+
+                  Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Column(Modifier.weight(1f)) { OrderForm(vm) }
+                      Column(Modifier.weight(1f)) { OrderBookView(vm) }
+                  }
+                  Spacer(Modifier.height(24.dp))
+              }
+
+              if (showSymbol) SymbolDialog("切換代號", "例如 AAPL", onDismiss = { showSymbol = false }) { vm.setSymbol(it); showSymbol = false }
+          }
+
+          @Composable
+          private fun Stat(label: String, v: Double?, color: Color = C.text) {
+              Row {
+                  Text(label, color = C.sub, fontSize = 13.sp)
+                  Spacer(Modifier.width(4.dp))
+                  Text(if (v == null || v == 0.0) "--" else fmtPrice(v), color = color, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+              }
+          }
+
+          @Composable
+          fun SymbolDialog(title: String, hint: String, onDismiss: () -> Unit, onOk: (String) -> Unit) {
+              var s by remember { mutableStateOf("") }
+              AlertDialog(
+                  onDismissRequest = onDismiss,
+                  containerColor = C.card,
+                  title = { Text(title) },
+                  text = {
+                      androidx.compose.material3.OutlinedTextField(
+                          value = s, onValueChange = { s = it.uppercase() }, singleLine = true,
+                          placeholder = { Text(hint) },
+                      )
+                  },
+                  confirmButton = { TextButton(onClick = { onOk(s) }) { Text("確定") } },
+                  dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+              )
+          }
+
+          @Composable
+          private fun OrderForm(vm: AppVM) {
+              val ud = LocalUpDown.current
+              val q = vm.quote
+              val last = q?.last ?: 0.0
+
+              var buy by remember(vm.symbol) { mutableStateOf(true) }
+              var limitMode by remember(vm.symbol) { mutableStateOf(false) }
+              var priceText by remember(vm.symbol) { mutableStateOf("") }
+              var qtyText by remember(vm.symbol) { mutableStateOf("") }
+              var pct by remember(vm.symbol) { mutableFloatStateOf(0f) }
+              var ext by remember { mutableStateOf(false) }
+              var tpOn by remember(vm.symbol) { mutableStateOf(false) }
+              var tpText by remember(vm.symbol) { mutableStateOf("") }
+              var slText by remember(vm.symbol) { mutableStateOf("") }
+              var menu by remember { mutableStateOf(false) }
+              var confirm by remember { mutableStateOf(false) }
+
+              val limit = priceText.toDoubleOrNull()?.takeIf { it > 0 }
+              val ref = if (limitMode) (limit ?: last) else (if (buy) (q?.ask?.takeIf { it > 0 } ?: last) else (q?.bid?.takeIf { it > 0 } ?: last))
+              val qty = qtyText.toIntOrNull() ?: 0
+              val held = vm.positions.firstOrNull { it.symbol == vm.symbol }?.qty ?: 0.0
+              val avail = vm.balances?.available ?: 0.0
+              val sideColor = if (buy) ud.first else ud.second
+              val tp = if (tpOn && buy) tpText.toDoubleOrNull() else null
+              val sl = if (tpOn && buy) slText.toDoubleOrNull() else null
+
+              fun qtyFor(p: Float): Int = if (ref <= 0) 0 else if (buy) floor(p * avail / ref).toInt() else floor(p * held).toInt()
+
+              Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Row(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(4.dp)) {
+                      Text("買入", Modifier.weight(1f).clickable { buy = true; pct = 0f }.background(if (buy) C.buyBg else Color.Transparent, RoundedCornerShape(8.dp)).padding(vertical = 8.dp),
+                          color = if (buy) ud.first else C.sub, fontSize = 15.sp, fontWeight = FontWeight.Medium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                      Text("賣出", Modifier.weight(1f).clickable { buy = false; pct = 0f; tpOn = false }.background(if (!buy) C.sellBg else Color.Transparent, RoundedCornerShape(8.dp)).padding(vertical = 8.dp),
+                          color = if (!buy) ud.second else C.sub, fontSize = 15.sp, fontWeight = FontWeight.Medium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                  }
+
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("盤前盤後", color = C.sub, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                      Switch(ext, { ext = it; if (it) limitMode = true }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
+                  }
+
+                  Box {
+                      OutlinedButton(onClick = { menu = true }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                          Text(if (limitMode) "限價" else "市價", color = C.text, modifier = Modifier.weight(1f))
+                          Icon(Icons.Filled.KeyboardArrowDown, null, tint = C.sub)
+                      }
+                      DropdownMenu(menu, { menu = false }) {
+                          DropdownMenuItem(text = { Text("市價") }, onClick = { limitMode = false; ext = false; menu = false })
+                          DropdownMenuItem(text = { Text("限價") }, onClick = { limitMode = true; menu = false })
+                      }
+                  }
+
+                  if (limitMode) NumField(priceText, { priceText = it }, "限價 USD", Modifier.fillMaxWidth())
+                  else Column(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(12.dp)) {
+                      Text("市場價 USD", color = C.sub, fontSize = 11.sp)
+                      Text("≈ ${if (ref > 0) fmtPrice(ref) else "--"}", fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                  }
+
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                      StepButton("−") { val n = max(0, qty - 1); qtyText = n.toString() }
+                      NumField(qtyText, { qtyText = it.filter(Char::isDigit); pct = 0f }, "數量（股）", Modifier.weight(1f), decimal = false)
+                      StepButton("+") { qtyText = (qty + 1).toString() }
+                  }
+
+                  Slider(
+                      value = pct, onValueChange = { pct = it; qtyText = qtyFor(it).toString() },
+                      steps = 3, colors = SliderDefaults.colors(thumbColor = C.text, activeTrackColor = sideColor, inactiveTrackColor = C.card2),
+                  )
+
+                  Column(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(12.dp)) {
+                      Text("合計 USD", color = C.sub, fontSize = 11.sp)
+                      Text(if (qty > 0 && ref > 0) fmtMoney(qty * ref) else "--", fontSize = 16.sp)
+                  }
+                  Row(Modifier.fillMaxWidth()) {
+                      Text(if (buy) "可用" else "持有", color = C.sub, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                      Text(if (buy) "${fmtMoney(avail)} USD" else "${fmtQty(held)} 股", fontSize = 12.sp)
+                  }
+
+                  if (buy) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Checkbox(tpOn, { tpOn = it }, colors = CheckboxDefaults.colors(checkedColor = C.green))
+                          Text("TP/SL", color = C.text)
+                      }
+                      if (tpOn) {
+                          NumField(tpText, { tpText = it }, "止盈價（高於現價）", Modifier.fillMaxWidth())
+                          NumField(slText, { slText = it }, "止損價（低於現價）", Modifier.fillMaxWidth())
+                      }
+                  }
+
+                  val canSubmit = vm.tradingEnabled && qty > 0 && (!limitMode || limit != null) && !vm.busy
+                  Button(
+                      onClick = {
+                          when {
+                              ext && !limitMode -> vm.message = "盤前盤後僅支援限價單"
+                              tpOn && buy && tp == null && sl == null -> vm.message = "請輸入止盈或止損價"
+                              tp != null && tp <= ref -> vm.message = "止盈價必須高於現價"
+                              sl != null && sl >= ref -> vm.message = "止損價必須低於現價"
+                              else -> confirm = true
+                          }
+                      },
+                      enabled = canSubmit,
+                      modifier = Modifier.fillMaxWidth().height(48.dp),
+                      shape = RoundedCornerShape(12.dp),
+                      colors = ButtonDefaults.buttonColors(containerColor = sideColor, contentColor = Color.White, disabledContainerColor = C.card2, disabledContentColor = C.sub),
+                  ) {
+                      Text(
+                          if (!vm.tradingEnabled) "下單未啟用（設定中開啟）" else (if (buy) "買入 " else "賣出 ") + vm.symbol,
+                          fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                      )
+                  }
+              }
+
+              if (confirm) {
+                  val summary = buildString {
+                      append(if (buy) "買入 " else "賣出 ").append(vm.symbol).append(" × ").append(qty).append(" 股\n")
+                      append(if (limitMode) "限價 ${fmtPrice(limit ?: 0.0)}" else "市價（約 ${fmtPrice(ref)}）")
+                      if (ext) append("，含盤前盤後")
+                      append("\n預估金額 ${fmtMoney(qty * ref)} USD")
+                      if (tp != null) append("\n止盈 ${fmtPrice(tp)}")
+                      if (sl != null) append("\n止損 ${fmtPrice(sl)}")
+                  }
+                  AlertDialog(
+                      onDismissRequest = { confirm = false },
+                      containerColor = C.card,
+                      title = { Text("確認送出委託") },
+                      text = { Text(summary) },
+                      confirmButton = {
+                          TextButton(onClick = {
+                              confirm = false
+                              vm.submitOrder(buy, qty, if (limitMode) limit else null, ext, tp, sl)
+                          }) { Text("確認下單", color = sideColor, fontWeight = FontWeight.Bold) }
+                      },
+                      dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
+                  )
+              }
+          }
+
+          @Composable
+          private fun StepButton(label: String, onClick: () -> Unit) {
+              Box(Modifier.size(32.dp).clickable(onClick = onClick).background(C.card, RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+                  Text(label, fontSize = 18.sp)
+              }
+          }
+
+          @Composable
+          private fun OrderBookView(vm: AppVM) {
+              val ud = LocalUpDown.current
+              val q = vm.quote
+              var a = vm.asks
+              var b = vm.bids
+              val fallback = a.isEmpty() && b.isEmpty()
+              if (fallback && q != null) {
+                  if (q.ask > 0) a = listOf(BookLevel(q.ask, q.askSize))
+                  if (q.bid > 0) b = listOf(BookLevel(q.bid, q.bidSize))
+              }
+              val askRows = a.sortedBy { it.price }.take(7).reversed()
+              val bidRows = b.sortedByDescending { it.price }.take(7)
+              val maxSize = max(1.0, (askRows + bidRows).maxOfOrNull { it.size } ?: 1.0)
+
+              Column {
+                  Row(Modifier.fillMaxWidth()) {
+                      Text("價格\nUSD", color = C.sub, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                      Text("數量\n股", color = C.sub, fontSize = 11.sp, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+                  }
+                  Spacer(Modifier.height(4.dp))
+                  for (l in askRows) BookRow(l, maxSize, ud.second)
+                  Column(Modifier.padding(vertical = 8.dp)) {
+                      Text("最新成交價", color = C.sub, fontSize = 11.sp)
+                      Text(if ((q?.last ?: 0.0) > 0) fmtPrice(q!!.last) else "--", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = pnlColor(q?.change ?: 0.0, ud))
+                  }
+                  for (l in bidRows) BookRow(l, maxSize, ud.first)
+                  if (fallback) Text("未取得 Level 2，僅顯示最佳買賣價", color = C.sub, fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp))
+              }
+          }
+
+          @Composable
+          private fun BookRow(l: BookLevel, maxSize: Double, color: Color) {
+              val frac = (l.size / maxSize).toFloat().coerceIn(0f, 1f)
+              Row(
+                  Modifier.fillMaxWidth().height(24.dp).drawBehind {
+                      drawRect(color.copy(alpha = 0.16f), Offset(size.width * (1 - frac), 0f), Size(size.width * frac, size.height))
+                  },
+                  verticalAlignment = Alignment.CenterVertically,
+              ) {
+                  Text(fmtPrice(l.price), color = color, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                  Text(fmtQty(l.size), fontSize = 12.sp, modifier = Modifier.padding(end = 2.dp))
+              }
+          }
+
+          @Composable
+          private fun OrdersPage(vm: AppVM) {
+              val ud = LocalUpDown.current
+              var cancelId by remember { mutableStateOf<Long?>(null) }
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("近 30 天委託", color = C.sub, modifier = Modifier.weight(1f))
+                      TextButton(onClick = { vm.refreshOrdersNow() }) { Text("重新整理") }
+                  }
+                  if (vm.orders.isEmpty()) Text("沒有委託紀錄", color = C.sub, modifier = Modifier.padding(24.dp))
+                  for (o in vm.orders) {
+                      CardBox(Modifier.fillMaxWidth()) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text(o.symbol, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                              Spacer(Modifier.width(8.dp))
+                              Text(if (o.instruction.startsWith("BUY")) "買入" else "賣出", color = if (o.instruction.startsWith("BUY")) ud.first else ud.second, fontSize = 13.sp)
+                              Spacer(Modifier.weight(1f))
+                              Text(o.status, color = C.sub, fontSize = 12.sp)
+                          }
+                          Text("${fmtQty(o.filled)} / ${fmtQty(o.qty)} 股　${o.type}${o.price?.let { " @ " + fmtPrice(it) } ?: ""}", color = C.sub, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text(fmtOrderTime(o.time), color = C.sub, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                              if (o.cancelable) TextButton(onClick = { cancelId = o.id }) { Text("取消委託", color = ud.second) }
+                          }
+                      }
+                  }
+              }
+              cancelId?.let { id ->
+                  AlertDialog(
+                      onDismissRequest = { cancelId = null },
+                      containerColor = C.card,
+                      title = { Text("取消委託 #$id？") },
+                      confirmButton = { TextButton(onClick = { vm.cancelOrder(id); cancelId = null }) { Text("確認取消") } },
+                      dismissButton = { TextButton(onClick = { cancelId = null }) { Text("返回") } },
+                  )
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/res/drawable/ic_launcher_fg.xml')"
+          cat > 'app/src/main/res/drawable/ic_launcher_fg.xml' <<'__EOF__'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#F6465D" android:pathData="M36,34h6v40h-6z"/>
+              <path android:fillColor="#F6465D" android:pathData="M31,44h16v18h-16z"/>
+              <path android:fillColor="#2EBD85" android:pathData="M66,30h6v44h-6z"/>
+              <path android:fillColor="#2EBD85" android:pathData="M61,38h16v24h-16z"/>
+          </vector>
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')"
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/bg"/>
+              <foreground android:drawable="@drawable/ic_launcher_fg"/>
+          </adaptive-icon>
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
+          cat > 'app/src/main/res/values/strings.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Schwab Trader</string>
+          </resources>
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
+          cat > 'app/src/main/res/values/themes.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#0B0B0F</color>
+              <style name="Theme.App" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+              </style>
+          </resources>
+          __EOF__
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'__EOF__'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          __EOF__
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'__EOF__'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          __EOF__
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'__EOF__'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SchwabTrader"
+          include(":app")
+          __EOF__
+          # Fixed signing key so every build can update the previous install
+          base64 -d > release.keystore <<'__EOF__'
+          MIIKIAIBAzCCCcoGCSqGSIb3DQEHAaCCCbsEggm3MIIJszCCBboGCSqGSIb3DQEHAaCCBasEggWn
+          MIIFozCCBZ8GCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM
+          MCsEFOUbDPtF0mcDa1xx4duHcaCdPYi5AgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQB
+          KgQQSVjvrZBG2HosxqezLrhlegSCBNAzGsgzaHcUCTP26PwN/DRXpST18UhA+3L4XiM4CkBL90xx
+          alRSMlugl8lqYzRw+8uhjStdf+xem78CsEZNsqvrOvKwAE1SLtbdwAAhwE/d27cFmP3s3cjw9uT6
+          wFIZICvO1GblOnbgq/4K0cYL8Ju9e57vNkFrcVz9fWCV9PGtzg/9Y07yG9bNxMGrmM3Yu4qpxIZZ
+          AuTWUrCg3kAiCK4yoS3ECQmPrWM45/5VvNatCxp9YGjqYZYdqOOU7GtLSJY7FFWRXO8ZbNhS7/Bs
+          xgz7soKrPG9TO5tP1bY5UgKIBYhzypFbnIFKshIkE7nYncAnUjjRimUHzHnlg9UuRDhONrFdphQf
+          pWBuu8P+p5TUkwEb3L9FaI+xkMzRkxfgN/TFuL4Q/+VO9Nzm3U2cBisF9jqqCpely+choNgjBajr
+          dTlBoLi6F8xv++9NNQYMEmUoQ7NnZt1PXCIQCZoI4XEA8LGmlPL/iGjqsHTAkS4HAq3bVCeew2OZ
+          hWm027sdPZri4sOM1yhvpRD/8tkJPxrRJvSXstfQxkhuHCtallK2gJJprX0duHPHSOxNxx5xxBK/
+          1GFXYAb0DB9MUgxOjIO1PllSNtAIqqSLbZYidKU6Mf3o81SaGHqKN97/rX3GFMn2PbH0zEyklSwZ
+          6GA4RzkuXR8zy43B4c+zKpXq/Y24LMPIqvDCMh1OSnM3q99haL4KhwaExGW1mMfNFgzHIB11kZC5
+          U5r9ni+HyQBJvy1VCYFYmzy+8+OzxL4oC6JwAc1F24Uv0IG4n7y829P3ek89ypXdVjDHkdhI/dCe
+          V+w6yl1AbBFKtEB7M/LXtcH80eNkkWFcT7XBtEB3dBpRZjYFIi3/3tJiL3OSMVFXpBX7aahVMXpu
+          +2nxs1nH6SkNVuVxBWX6YItDVFXnSimIG8WKEeOABDIOfNFrl1iWY23CYARyAFRpiM9ARLufyJbS
+          1NL+L/HWMFXzPkmdY1gL9QgAM5YK+jLpAf3AVm4Ic3DqlRSzs9THe1IHnV1Tv7JUEhxLZDRNyO8h
+          2KFqaAJqzoCs5eCgXR4fKCaHqP/IiUahpMn+Z5y92DTa0kv2GQDk0TT87iAWIWSk/Vpa4bVD6sr1
+          F3+8hOegPAbNMG8u97kPEcV2mTB1NGtvNHYOkzt6/O7FoypA3zv1XKlB0fpQUB79wxUsIla3Smre
+          RMsCFaMPxs6s2AqtxdThVXl5yIi0hTJAsZXqosPtA9ZTfIar03wvWOBsSM8e1HUqxW93QiKp4JJj
+          xGk0rw1M351YDWV0+14JnKZ/pxz044QVKrexW0N+PpGDBT1B5I3AZ5K5m/lyxMUcXXCka9k5hHBV
+          x9Oyl+4rU1qWH/M4azpUv5toHXeptxjy8E7YrjqeaaRzdYNWeMGyX45Z+XSTyZAd29LIGPM1l71G
+          YLDQHDiABBXCkexs/1kC2/1khUDM34+eE7YxAbhe4R7Uilsyv+iLFVXsJmB7gSbvkrzvrzFy3vMG
+          sfOxHrgnBuMhOUFn8HMuGg+d2LheYc47S2gV3ZxAuv40j5QRGpUOP3RuaP2305PD0xe1XXM+endL
+          Zwa8NtV5u+AYh6wOSJb7nA9XuVResLo7g4IbGbeR0jcd6nHHvebJ7efqez7OrBl7grvyb24XQta/
+          lzFMMCcGCSqGSIb3DQEJFDEaHhgAcwBjAGgAdwBhAGIAdAByAGEAZABlAHIwIQYJKoZIhvcNAQkV
+          MRQEElRpbWUgMTc5Njg2NzI5ODM4NDCCA/EGCSqGSIb3DQEHBqCCA+IwggPeAgEAMIID1wYJKoZI
+          hvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSsC+549L4SDvXFA9CLZG/Nxwc3
+          9QICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPKC1+hDe9viD8rb3uF9536AggNg
+          WMDUw4TkCCxNKXNlZh9Hug5Q7ZQ9pJsEFFQEuKesxLAti+iG1GRHspCvOn2u2rfNRdsJDlq4GUj9
+          yvKg/J04SdnygdRkJ/SliePWsj3PAYJNMPuGwMQxiWoRAfdD5vhjf4mtgxK4d7STbahExJ29RO1i
+          mkhDG0y+h4n/79e5gDyODeyUvGFD5de+e3w8EH8L7pIrrzabwBaosN1mKm3Hrn8rVoAh5jPbAFaF
+          H7p4rFTDlfVtpK5QkjJhcHNd65J+C+HGlKzNCe2/BQa1fTF3ZO0WXrCP710ij4ON7ITJkuNLqDd6
+          mc+wNgI4mcAkVEmnMhgIExj7h4LZfB4/bhKBWMmAv4xgvEJzT4eTVxm7B3XIh6YU9ShjKm9ijs7+
+          1VXg8qtZWyNpHswtQvRGYaYCrOU3yhsYOxRdOsczC/Ui/yfUHeAHEZ4J7BmiktPb98i6ScAuyzxA
+          Kn9CU+Gf3UoFz5acUkr5KEgmg4MfKQ8oo3tamtICADsTy/0EHAdfVS/4YEuNUtzkl4Rh6C2hk1qd
+          ozutmk3KtOnl7jBThCAQzx72GIF/BC4/DzYw06bPJWrnzOhhzLGKYcxl5AuLZP9BQdLU4iTk8fWI
+          naiTPEbBbD7FSkNmJWBWjDXMJhmIogBroJXFtTxil6esoPE1pVBrNrCPzZlpzLm0DrG86v506iLB
+          AleOlzZKs6u46FJjZAtAGWt+ELCqb56zmJlDaY9gC3Rz1JKelG3n5gU7etqKIxfcHyJ9soDM6UPj
+          d997g2CT2AAk+5aMp8UV5uHElWYOFwz8Zvdi44Nhph5PWDHyDMjjJYpemJWY6dgf1G/KswUDFpTa
+          8l2A7KAqZaOUtQ8qEMIg4ZGnbLFzMjci5ZTFbzxOS+mUXO6TfAZEazsGE64ao/E9m5cEHVmkK0wQ
+          Dc/odKrFAN0lvSGjfCKIYjBRvOqy5TGv262WdxxgYK0j5cmXyPRJeXJWSgkAAjJc2rIRoWSjqpEQ
+          OKfGVgtdfh0J4buSGl9lZ+XV3Tfzmw/+pdigc5QjkxW6Gx+WzhxoK+KcPcRiUrNt28w4JJNZLh2l
+          JuRDVbfMLIzve9/8GOhJdX2JopcREzfPTPS5IXbhAaz/Lctr9JfeDB2dRVBF9c5QFw+W+MC0/RVq
+          I2vrRsIRuXj9ME0wMTANBglghkgBZQMEAgEFAAQgTKSulC0vX+EleGTE2Js94uptoyzHGrkzLgdk
+          RkvLhzAEFCliQ+Scr2mhzmJxsEvYGrCo/80BAgInEA==
+          __EOF__
+          find . -type f | sort
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: Build release APK
+        working-directory: SchwabTrader
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - name: Show APK size
+        run: ls -lh SchwabTrader/app/build/outputs/apk/release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SchwabTrader-apk
+          path: SchwabTrader/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
