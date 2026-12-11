@@ -625,7 +625,7 @@ jobs:
                   message = "模擬帳戶已重設"
               }
 
-              fun setUseSchwab(v: Boolean) {
+              fun switchAccount(v: Boolean) {
                   if (v && !schwabLinked) { message = "請先在設定登入嘉信"; return }
                   useSchwab = v
                   store.useSchwab = v
@@ -657,7 +657,7 @@ jobs:
                           schwabLinked = true
                           showSchwabLogin = false
                           accounts = emptyList()
-                          setUseSchwab(true)
+                          switchAccount(true)
                           message = "嘉信授權成功，已切換為嘉信帳戶（真實下單預設關閉）"
                       } catch (e: Exception) {
                           showSchwabLogin = false
@@ -674,7 +674,7 @@ jobs:
                   accounts = emptyList()
                   tradingEnabled = false
                   store.tradingEnabled = false
-                  setUseSchwab(false)
+                  switchAccount(false)
                   message = "已登出嘉信"
               }
 
@@ -2442,8 +2442,8 @@ jobs:
 
                   CardBox(Modifier.fillMaxWidth()) {
                       Text("交易帳戶", fontWeight = FontWeight.Medium)
-                      AccountRow("內建模擬帳戶（約 23 萬美元，本機運作）", !vm.useSchwab) { vm.setUseSchwab(false) }
-                      AccountRow("嘉信真實帳戶" + if (vm.schwabLinked) "" else "（尚未登入）", vm.useSchwab) { vm.setUseSchwab(true) }
+                      AccountRow("內建模擬帳戶（約 23 萬美元，本機運作）", !vm.useSchwab) { vm.switchAccount(false) }
+                      AccountRow("嘉信真實帳戶" + if (vm.schwabLinked) "" else "（尚未登入）", vm.useSchwab) { vm.switchAccount(true) }
                       if (vm.accounts.size > 1) {
                           for (a in vm.accounts) AccountRow("　帳號 ****" + a.number.takeLast(4), a.hash == vm.accountHash) { vm.chooseAccount(a.hash) }
                       }
