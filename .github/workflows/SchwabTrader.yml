@@ -174,6 +174,7 @@ jobs:
               val watchlist = mutableStateListOf<String>().apply { addAll(store.watchlist.split(",").filter { it.isNotBlank() && !it.endsWith(".TW") && !it.endsWith(".TWO") }) }
               var watchQuotes by mutableStateOf<Map<String, Quote>>(emptyMap())
               val indexSymbols = listOf("^GSPC", "^DJI", "^IXIC")
+              var chartOn by mutableStateOf(store.chartOn)
               var indicators by mutableStateOf(store.indicators.split(",").filter { it.isNotBlank() }.toSet())
               var moverSet by mutableStateOf("WATCH") // WATCH / US
               var moverUp by mutableStateOf(true)
@@ -327,6 +328,7 @@ jobs:
               }
 
               private suspend fun refreshCandles() {
+                  if (!chartOn) return
                   val s = symbol
                   val t = tf
                   val list = yahoo.history(s, t)
@@ -569,6 +571,12 @@ jobs:
 
               fun updateRedUp(v: Boolean) { redUp = v; store.redUp = v }
 
+              fun showChart(v: Boolean) {
+                  chartOn = v
+                  store.chartOn = v
+                  if (v) viewModelScope.launch { guarded { refreshCandles() } } else candles = emptyList()
+              }
+
               fun toggleIndicator(key: String) {
                   indicators = if (key in indicators) indicators - key else indicators + key
                   store.indicators = indicators.joinToString(",")
@@ -736,7 +744,7 @@ jobs:
                       setContent {
                           AppTheme {
                               Surface(Modifier.fillMaxSize(), color = C.bg, contentColor = C.text) {
-                                  CrashScreen(crashText) { Diag.clearCrash(); recreate() }
+                                  CrashScreen(crashText) { Diag.clearCrash(); Store(this@MainActivity).chartOn = false; recreate() }
                               }
                           }
                       }
@@ -1620,6 +1628,9 @@ jobs:
               var indicators: String
                   get() = sp.getString("indicators", "vol,vegas_ema,vegas_sig") ?: ""
                   set(v) { sp.edit().putString("indicators", v).apply() }
+              var chartOn: Boolean
+                  get() = sp.getBoolean("chartOn", false)
+                  set(v) { sp.edit().putBoolean("chartOn", v).apply() }
               var crash: String
                   get() = sp.getString("crash", "") ?: ""
                   set(v) { sp.edit().putString("crash", v).commit() }
@@ -2288,8 +2299,8 @@ jobs:
           import androidx.compose.ui.graphics.drawscope.clipRect
           import androidx.compose.ui.input.pointer.pointerInput
           import androidx.compose.ui.text.TextStyle
-          import androidx.compose.ui.text.drawText
-          import androidx.compose.ui.text.rememberTextMeasurer
+          import androidx.compose.ui.graphics.nativeCanvas
+          import androidx.compose.ui.graphics.toArgb
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
           import app.schwabtrader.Candle
@@ -2332,11 +2343,11 @@ jobs:
           @Composable
           fun CandleChart(candles: List<Candle>, last: Double, tf: TF, indicators: Set<String>, modifier: Modifier = Modifier) {
               val ud = LocalUpDown.current
-              val measurer = rememberTextMeasurer()
               var visible by remember { mutableFloatStateOf(70f) }
               var back by remember { mutableFloatStateOf(0f) }
               var cross by remember { mutableStateOf<Offset?>(null) }
               val timeFmt = remember(tf) { SimpleDateFormat(if (tf.intraday) "MM/dd HH:mm" else "yy/MM/dd", Locale.US) }
+              val paint = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) }
               val small = TextStyle(color = C.sub, fontSize = 10.sp)
               val tiny = TextStyle(color = C.sub, fontSize = 9.sp)
 
@@ -2368,11 +2379,17 @@ jobs:
                       },
               ) {
                   try {
-                  // Text is measured with unbounded constraints and drawn from the finished layout, so a label near or
-                  // outside the canvas edge can never produce negative constraints. Labels outside the canvas are skipped.
+                  // Labels are drawn with Android's native canvas: unlike Compose's drawText it never computes layout
+                  // constraints, so a label near or outside the canvas edge cannot throw. Out-of-canvas labels are skipped.
                   fun txt(text: String, at: Offset, style: TextStyle) {
                       if (at.x < -4f || at.x > size.width - 4f || at.y < -30.dp.toPx() || at.y > size.height - 4f) return
-                      drawText(measurer.measure(text, style), topLeft = at)
+                      paint.color = style.color.toArgb()
+                      paint.textSize = style.fontSize.toPx()
+                      drawContext.canvas.nativeCanvas.drawText(text, at.x, at.y + paint.textSize * 0.85f, paint)
+                  }
+                  fun tw(text: String, style: TextStyle): Float {
+                      paint.textSize = style.fontSize.toPx()
+                      return paint.measureText(text)
                   }
                   if (candles.isEmpty()) {
                       txt("載入中…", Offset(size.width / 2 - 24.dp.toPx(), size.height / 2), small.copy(fontSize = 12.sp))
@@ -2491,7 +2508,7 @@ jobs:
                               drawPath(path, col)
                           }
                           fun label(text: String, cx: Float, yy: Float, col: Color) {
-                              val w = measurer.measure(text, tiny).size.width
+                              val w = tw(text, tiny)
                               txt(text, Offset(cx - w / 2f, yy), tiny.copy(color = col))
                           }
                           for (g in start until end) {
@@ -2566,7 +2583,7 @@ jobs:
                       for ((t, col) in items) {
                           if (lx > plotW - 40.dp.toPx()) break
                           txt(t, Offset(lx, 2.dp.toPx()), tiny.copy(color = col))
-                          lx += measurer.measure(t, tiny).size.width + 8.dp.toPx()
+                          lx += tw(t, tiny) + 8.dp.toPx()
                       }
                   }
                   } catch (e: Exception) {
@@ -3205,11 +3222,17 @@ jobs:
                       StatText("成交量", q?.volume?.takeIf { it > 0 }?.let { fmtVol(it) } ?: "--")
                   }
 
-                  Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp)) {
-                      for (t in TF.entries) Pill(t.label, vm.tf == t) { vm.changeTf(t) }
-                      Pill("指標 ▾", false) { showIndicators = true }
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text("K 線圖", color = C.sub, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                      Switch(vm.chartOn, { vm.showChart(it) }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
                   }
-                  CandleChart(vm.candles, q?.last ?: 0.0, vm.tf, vm.indicators, Modifier.fillMaxWidth().height(320.dp).padding(horizontal = 8.dp))
+                  if (vm.chartOn) {
+                      Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp)) {
+                          for (t in TF.entries) Pill(t.label, vm.tf == t) { vm.changeTf(t) }
+                          Pill("指標 ▾", false) { showIndicators = true }
+                      }
+                      CandleChart(vm.candles, q?.last ?: 0.0, vm.tf, vm.indicators, Modifier.fillMaxWidth().height(320.dp).padding(horizontal = 8.dp))
+                  }
 
                   Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                       Column(Modifier.weight(1f)) { OrderForm(vm) }
