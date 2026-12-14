@@ -1,5 +1,5 @@
-name: SchwabTrader V9.0.0 Verified APK
-run-name: V9.0.0 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
+name: SchwabTrader V9.2.0 Verified APK
+run-name: V9.2.0 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
 on:
   workflow_dispatch:
 permissions:
@@ -13,7 +13,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "BUILD_VERSION=9.0.0 VERSION_CODE=15 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "BUILD_VERSION=9.2.0 VERSION_CODE=17 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
           rm -rf SchwabTrader
           mkdir -p SchwabTrader && cd SchwabTrader
           mkdir -p "$(dirname 'app/build.gradle.kts')"
@@ -32,8 +32,8 @@ jobs:
                   applicationId = "app.schwabtrader"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 15
-                  versionName = "9.0.0"
+                  versionCode = 17
+                  versionName = "9.2.0"
                   resourceConfigurations += listOf("zh-rTW", "en")
               }
           
@@ -262,7 +262,7 @@ jobs:
                       } catch (e: CancellationException) { throw e }
                       catch (e: Exception) {
                           Diag.report("熱門股", e)
-                          hotError = "Yahoo 榜單暫時無法取得，請稍後重試"
+                          hotError = "榜單更新失敗"
                       } finally { hotLoading = false }
                   }
               }
@@ -284,7 +284,7 @@ jobs:
               fun clearRecent() { recentSymbols.clear(); store.recentSymbols = "" }
               fun refreshMarket() { viewModelScope.launch { guarded(show = false) { refreshWatch() } } }
               var watchQuotes by mutableStateOf<Map<String, Quote>>(emptyMap())
-              val indexSymbols = listOf("^GSPC", "^DJI", "^IXIC")
+              val indexSymbols = listOf("^GSPC", "^DJI", "^IXIC", "SOXX")
               var chartHeight by mutableStateOf(store.chartHeight)
                   private set
               var compactTrade by mutableStateOf(store.compactTrade)
@@ -310,6 +310,26 @@ jobs:
               var positions by mutableStateOf<List<Position>>(emptyList())
               var orders by mutableStateOf<List<OrderInfo>>(emptyList())
               private var holdQuotes by mutableStateOf<Map<String, Quote>>(emptyMap())
+              private var positionQuoteSymbol: String? = null
+              fun setPositionQuoteSymbol(s: String?) {
+                  positionQuoteSymbol = s
+                  if (s != null) positionQuote(s)?.let { holdQuotes = MarketIntegrity.merge(holdQuotes, mapOf(s to it)) }
+                  updateStreaming()
+              }
+              fun positionQuote(s: String): Quote? {
+                  val candidates = listOfNotNull(holdQuotes[s], quote?.takeIf { it.symbol == s }, watchQuotes[s])
+                  return candidates.filter { it.last.isFinite() && it.last > 0 }.maxWithOrNull(compareBy<Quote> { it.marketTime }.thenBy { it.receivedAt })
+              }
+              suspend fun refreshPositionQuote(s: String) {
+                  val q = yahoo.quote(s)?.takeIf { it.symbol == s && it.last.isFinite() && it.last > 0 } ?: return
+                  if (positionQuoteSymbol != s) return
+                  holdQuotes = MarketIntegrity.merge(holdQuotes, mapOf(s to q))
+                  if (!useSchwab) {
+                      val fills = paper.onPrices(mapOf(s to holdQuotes.getValue(s)))
+                      if (fills.isNotEmpty()) message = fills.joinToString("；")
+                      applyPaper()
+                  }
+              }
               var equityHistory by mutableStateOf(EquityHistory.decode(store.equityHistory))
                   private set
               var valuedHoldings by mutableStateOf(0)
@@ -379,11 +399,11 @@ jobs:
               private fun liveSymbols(): List<String> {
                   val raw = if (isDetail) listOf(symbol) else when (tab) {
                       Tab.TRADE -> listOf(symbol)
-                      Tab.MARKETS -> watchlist.toList() + listOf("^GSPC", "^DJI", "^IXIC")
+                      Tab.MARKETS -> watchlist.toList() + indexSymbols
                       Tab.HOT -> emptyList()
                       Tab.ASSETS -> if (useSchwab) emptyList() else paper.heldSymbols().toList()
                   }
-                  return (raw + if (!useSchwab) paper.workingSymbols().toList() else emptyList()).distinct()
+                  return (raw + (if (!useSchwab) paper.workingSymbols().toList() else emptyList()) + listOfNotNull(positionQuoteSymbol)).distinct()
               }
 
               /** Streaming only runs for the screen being shown and only while the app is in the foreground. */
@@ -500,8 +520,13 @@ jobs:
               }
 
               private fun updateBook(q: Quote) {
-                  bids = if (q.bid.isFinite() && q.bid > 0) listOf(BookLevel(q.bid, q.bidSize)) else emptyList()
-                  asks = if (q.ask.isFinite() && q.ask > 0) listOf(BookLevel(q.ask, q.askSize)) else emptyList()
+                  if (!useSchwab) {
+                      val book = ExecutionModel.simulatedBook(q.symbol, q.last)
+                      bids = book.first; asks = book.second
+                  } else {
+                      bids = if (q.bid.isFinite() && q.bid > 0) listOf(BookLevel(q.bid, q.bidSize)) else emptyList()
+                      asks = if (q.ask.isFinite() && q.ask > 0) listOf(BookLevel(q.ask, q.askSize)) else emptyList()
+                  }
               }
 
               private fun cancelChart() {
@@ -989,8 +1014,12 @@ jobs:
                   viewModelScope.launch {
                       var delegated = false
                       try {
-                          val q = yahoo.quote(p.symbol)
+                          val initial = positionQuote(p.symbol)
+                          val fetched = if (!live && initial != null && TradeChecks.fresh(initial.marketTime)) null else
+                              try { yahoo.quote(p.symbol) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
                           if (rev != accountRevision || live != useSchwab) return@launch
+                          val cached = positionQuote(p.symbol)
+                          val q = if (fetched != null && fetched.symbol == p.symbol && fetched.last.isFinite() && fetched.last > 0) MarketIntegrity.choose(cached, fetched) else cached
                           if (q == null || !TradeChecks.fresh(q.marketTime)) { message = "行情過舊，無法送出市價單"; return@launch }
                           if (live) {
                               if (!tradingEnabled || authBlocked || store.accountHash != hash || hash == null) return@launch
@@ -1082,6 +1111,7 @@ jobs:
                   accountUpdatedAt = 0L
                   useSchwab = v
                   store.useSchwab = v
+                  quote?.let { updateBook(it) }
                   balances = null; positions = emptyList(); orders = emptyList()
                   updateStreaming()
                   requestAccountRefresh()
@@ -1321,7 +1351,7 @@ jobs:
                           Tab.ASSETS -> screenState.SaveableStateProvider("assets") { AssetsScreen(vm) }
                       }
                   }
-                  if (!vm.isDetail) Text("V9.0.0 · Build 15", color = C.sub, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
+                  if (!vm.isDetail) Text("V9.2.0 · Build 17", color = C.sub, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
                   if (!vm.isDetail) NavigationBar(containerColor = C.card) {
                       for (t in Tab.entries) NavigationBarItem(
                           selected = vm.tab == t,
@@ -1366,6 +1396,40 @@ jobs:
               val bookTime: Long = 0L, // source time of a simultaneous bid/ask pair
           )
 
+          data class CompanyProfile(val type: String = "", val sector: String = "", val industry: String = "", val size: Double? = null, val currency: String = "", val category: String = "",
+              val shares: Double? = null, val floatShares: Double? = null, val trailingPE: Double? = null,
+              val forwardPE: Double? = null, val priceToBook: Double? = null, val eps: Double? = null,
+              val dividendYield: Double? = null, val beta: Double? = null, val averageVolume: Double? = null,
+              val expenseRatio: Double? = null,
+          ) {
+              val isFund: Boolean get() = type == "ETF" || type == "MUTUALFUND"
+              fun sizeText(): String = size?.takeIf { it.isFinite() && it > 0 }?.let { n ->
+                  val unit = if (currency.isBlank()) "" else " $currency"
+                  when {
+                      n >= 1e12 -> String.format(Locale.US, "%.2f兆", n / 1e12) + unit
+                      n >= 1e8 -> String.format(Locale.US, "%.2f億", n / 1e8) + unit
+                      n >= 1e4 -> String.format(Locale.US, "%.2f萬", n / 1e4) + unit
+                      else -> fmtMoney(n) + unit
+                  }
+              } ?: "--"
+          }
+          fun sectorLabel(s: String): String = when (s) {
+              "Technology" -> "科技"; "Financial Services" -> "金融"; "Healthcare" -> "醫療保健"
+              "Consumer Cyclical" -> "非必需消費"; "Consumer Defensive" -> "必需消費"
+              "Communication Services" -> "通訊服務"; "Industrials" -> "工業"; "Energy" -> "能源"
+              "Basic Materials" -> "原材料"; "Utilities" -> "公用事業"; "Real Estate" -> "房地產"
+              "Semiconductors" -> "半導體"; "Semiconductor Equipment & Materials" -> "半導體設備與材料"
+              "Software - Infrastructure" -> "基礎軟體"; "Software - Application" -> "應用軟體"
+              else -> s
+          }
+          object OverviewMetrics {
+              fun compact(n: Double?): String = n?.takeIf { it.isFinite() && it >= 0 }?.let { fmtVol(it) } ?: "--"
+              fun number(n: Double?): String = n?.takeIf { it.isFinite() }?.let { fmtPrice(it) } ?: "--"
+              fun ratio(n: Double?): String = n?.takeIf { it.isFinite() && it >= 0 }?.let { String.format(Locale.US, "%.2f%%", it * 100) } ?: "--"
+              fun turnover(volume: Double?, floatShares: Double?): Double? = if (volume != null && volume.isFinite() && volume >= 0 && floatShares != null && floatShares.isFinite() && floatShares > 0) volume / floatShares else null
+              fun estimatedValue(last: Double?, volume: Double?): Double? = if (last != null && last.isFinite() && last > 0 && volume != null && volume.isFinite() && volume >= 0) (last * volume).takeIf { it.isFinite() } else null
+              fun amplitude(high: Double?, low: Double?, prevClose: Double?): Double? = if (high != null && low != null && prevClose != null && high.isFinite() && low.isFinite() && prevClose.isFinite() && high >= low && low > 0 && prevClose > 0) (high - low) / prevClose else null
+          }
           data class Candle(val t: Long, val o: Double, val h: Double, val lo: Double, val c: Double, val v: Double)
           data class BookLevel(val price: Double, val size: Double)
           data class Position(
@@ -2759,6 +2823,71 @@ jobs:
                   ok.mapNotNull { (s, q) -> if (q != null) s to q else null }.toMap()
               }
           
+              private data class CachedProfile(val value: CompanyProfile, val at: Long)
+              private val profileCache = java.util.concurrent.ConcurrentHashMap<String, CachedProfile>()
+              suspend fun companyProfile(sym: String): CompanyProfile = withContext(Dispatchers.IO) {
+                  if (sym.startsWith("^")) return@withContext CompanyProfile()
+                  val now = System.currentTimeMillis()
+                  profileCache[sym]?.takeIf { now - it.at < if (it.value.size != null) 900_000L else 120_000L }?.let { return@withContext it.value }
+                  var result = CompanyProfile()
+                  // Company metadata is separate from price polling. Exact-symbol search provides classification fallback.
+                  try {
+                      val url = "https://query2.finance.yahoo.com/v1/finance/search".toHttpUrl().newBuilder()
+                          .addQueryParameter("q", sym).addQueryParameter("quotesCount", "8").addQueryParameter("newsCount", "0").build()
+                      val (code, body) = response(Request.Builder().url(url).header("User-Agent", UA).header("Accept", "application/json").build())
+                      if (code in 200..299) {
+                          val arr = JSONObject(body).optJSONArray("quotes")
+                          for (i in 0 until (arr?.length() ?: 0)) {
+                              val item = arr?.optJSONObject(i) ?: continue
+                              if (!item.optString("symbol").equals(sym, ignoreCase = true)) continue
+                              result = CompanyProfile(item.optString("quoteType"), item.optString("sectorDisp").ifBlank { item.optString("sector") }, item.optString("industryDisp").ifBlank { item.optString("industry") })
+                              break
+                          }
+                      }
+                  } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+                  try {
+                      if (System.currentTimeMillis() >= cooldownUntil) {
+                          suspend fun request(crumb: String?): Pair<Int, String> {
+                              val modules = if (result.type == "ETF" || result.type == "MUTUALFUND") "price,summaryDetail,defaultKeyStatistics,fundProfile,quoteType" else "price,summaryDetail,defaultKeyStatistics,assetProfile,quoteType"
+                              val b = "https://query1.finance.yahoo.com/v10/finance/quoteSummary/".toHttpUrl().newBuilder().addPathSegment(sym)
+                                  .addQueryParameter("modules", modules).addQueryParameter("formatted", "false").addQueryParameter("lang", "en-US").addQueryParameter("region", "US")
+                              if (crumb != null) b.addQueryParameter("crumb", crumb)
+                              return response(Request.Builder().url(b.build()).header("User-Agent", UA).header("Accept", "application/json").build(), screenerHttp)
+                          }
+                          var (code, body) = request(screenerCrumb)
+                          if (code == 401 || code == 403) {
+                              screenerCrumb = getScreenerCrumb()
+                              if (screenerCrumb != null) { val retry = request(screenerCrumb); code = retry.first; body = retry.second }
+                          }
+                          if (code == 429) cooldownUntil = System.currentTimeMillis() + 30_000L
+                          if (code in 200..299) {
+                              val obj = JSONObject(body).optJSONObject("quoteSummary")?.optJSONArray("result")?.optJSONObject(0)
+                              if (obj != null) {
+                                  val price = obj.optJSONObject("price"); val summary = obj.optJSONObject("summaryDetail")
+                                  val stats = obj.optJSONObject("defaultKeyStatistics"); val asset = obj.optJSONObject("assetProfile")
+                                  val fund = obj.optJSONObject("fundProfile")
+                                  val type = obj.optJSONObject("quoteType")?.optString("quoteType").orEmpty().ifBlank { price?.optString("quoteType").orEmpty().ifBlank { result.type } }
+                                  fun number(o: JSONObject?, key: String): Double? = (o?.optJSONObject(key)?.optDouble("raw") ?: o?.optDouble(key))?.takeIf { it.isFinite() }
+                                  fun positive(o: JSONObject?, key: String): Double? = number(o, key)?.takeIf { it > 0 }
+                                  val isFund = type == "ETF" || type == "MUTUALFUND"
+                                  val size = if (isFund) positive(summary, "totalAssets") ?: positive(stats, "totalAssets") else positive(price, "marketCap") ?: positive(summary, "marketCap")
+                                  result = CompanyProfile(type, asset?.optString("sector").orEmpty().ifBlank { result.sector }, asset?.optString("industry").orEmpty().ifBlank { result.industry }, size, price?.optString("currency").orEmpty(), fund?.optString("categoryName").orEmpty(),
+                                      shares = positive(stats, "sharesOutstanding"), floatShares = positive(stats, "floatShares"),
+                                      trailingPE = positive(summary, "trailingPE"), forwardPE = positive(summary, "forwardPE") ?: positive(stats, "forwardPE"),
+                                      priceToBook = positive(stats, "priceToBook"), eps = number(stats, "trailingEps"),
+                                      dividendYield = number(summary, "trailingAnnualDividendYield")?.takeIf { it >= 0 } ?: if (isFund) number(summary, "yield")?.takeIf { it >= 0 } else null,
+                                      beta = number(summary, "beta"), averageVolume = positive(summary, "averageVolume"),
+                                      expenseRatio = number(fund?.optJSONObject("feesExpensesInvestment"), "annualReportExpenseRatio")?.takeIf { it >= 0 },
+                                  )
+                              }
+                          }
+                      }
+                  } catch (e: CancellationException) { throw e } catch (_: Exception) { }
+                  if (profileCache.size >= 64) profileCache.clear()
+                  profileCache[sym] = CachedProfile(result, now)
+                  result
+              }
+
               /** Search by ticker or company name (US-listed stocks and ETFs). Returns symbol to name. */
               suspend fun search(q: String): List<Pair<String, String>> = withContext(Dispatchers.IO) {
                   try {
@@ -3216,7 +3345,6 @@ jobs:
                           Text("最大持倉 ${top.first().symbol} · " + String.format(Locale.US, "%.1f%%", kotlin.math.abs(top.first().value) / gross * 100), fontSize = 14.sp)
                           Text("前三大集中度  " + String.format(Locale.US, "%.1f%%", top.take(3).sumOf { kotlin.math.abs(it.value) } / gross * 100), fontSize = 14.sp)
                       }
-                      Text("依目前持倉市值估算，不含 ETF 穿透及衍生品 Delta。", color = C.sub, fontSize = 11.sp)
                   }
                   if (section == "持倉") {
                   Text("持倉 · ${vm.positions.size} 檔", fontSize = 16.sp, fontWeight = FontWeight.Bold)
@@ -3719,6 +3847,7 @@ jobs:
               "^GSPC" -> "S&P 500"
               "^DJI" -> "道瓊"
               "^IXIC" -> "那斯達克"
+              "SOXX" -> "SOXX"
               else -> s
           }
           
@@ -3794,18 +3923,18 @@ jobs:
                   }
                   LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                       item(key = "indices") {
-                          Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                              for (s in vm.indexSymbols) {
-                                  val q = vm.watchQuotes[s]
-                                  CardBox(Modifier.width(112.dp).clickable { vm.openDetail(s, q) }) {
-                                      Text(indexLabel(s), color = C.sub, fontSize = 12.sp, maxLines = 1)
-                                      Text(if (q != null) fmtMoney(q.last) else "--", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                                      Text(if (q != null) fmtPct(q.changePct) else "", color = pnlColor(q?.changePct ?: 0.0, ud), fontSize = 12.sp)
+                          Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                              for (sym in vm.indexSymbols) {
+                                  val q = vm.watchQuotes[sym]?.takeIf { it.last.isFinite() && it.last > 0 }
+                                  Column(Modifier.weight(1f).background(C.card, RoundedCornerShape(10.dp)).clickable { vm.openDetail(sym, q) }.padding(horizontal = 5.dp, vertical = 9.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                      Text(indexLabel(sym), color = C.sub, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                      Text(q?.let { fmtPrice(it.last) } ?: "--", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                      Text(q?.let { fmtPct(it.changePct) } ?: "--", color = if (q != null) pnlColor(q.changePct, ud) else C.sub, fontSize = 11.sp, maxLines = 1, softWrap = false)
                                   }
                               }
                           }
                           vm.watchError?.let { Text(it, color = Color(0xFFFFB020), fontSize = 11.sp, modifier = Modifier.padding(12.dp)) }
-                          if (vm.watchUpdatedAt > 0) Text("最近取得行情 " + java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(vm.watchUpdatedAt)) + "（本地時間，非成交時間）", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
+                          if (vm.watchUpdatedAt > 0) Text("更新 " + java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(vm.watchUpdatedAt)), color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
                       }
                       if (watch) {
                           if (vm.recentSymbols.isNotEmpty()) item(key = "recent") {
@@ -3846,7 +3975,6 @@ jobs:
                                   Pill("漲幅榜", vm.moverUp) { vm.setMoverSet(vm.moverSet, true) }
                                   Pill("跌幅榜", !vm.moverUp) { vm.setMoverSet(vm.moverSet, false) }
                               }
-                              Text("固定美股觀察池，非全市場排行", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
                               if (vm.movers.isEmpty()) Text("尚無資料，請稍後重試", color = C.sub, modifier = Modifier.padding(16.dp))
                           }
                           items(vm.movers.distinctBy { it.symbol }, key = { "mover:${it.symbol}" }) { q -> QuoteRow(q, fav = q.symbol in vm.watchlist, onFav = { vm.toggleFavorite(q.symbol) }, onClick = { vm.openDetail(q.symbol, q) }) }
@@ -3981,8 +4109,7 @@ jobs:
                       }
                   }) {
                       Text(tr("版本", "Version"), color = C.sub, fontSize = 12.sp)
-                      Text("9.0.0 · Build 15", fontWeight = FontWeight.Medium)
-                      Text("Yahoo Finance · USD", color = C.sub, fontSize = 12.sp)
+                      Text("9.2.0 · Build 17", fontWeight = FontWeight.Medium)
                   }
               }
               if (prompt) AlertDialog(onDismissRequest = { prompt = false; pin = "" }, containerColor = C.card,
@@ -4102,10 +4229,6 @@ jobs:
           
                   CardBox(Modifier.fillMaxWidth()) {
                       Text("資料與模擬帳戶", fontWeight = FontWeight.Medium)
-                      Text(
-                          "報價：Yahoo Finance 即時串流（公開、非官方來源，僅供參考）。買賣價僅顯示來源提供的資料，不是 Level 2。",
-                          color = C.sub, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp),
-                      )
                       OutlinedButton(onClick = { resetConfirm = true }, Modifier.fillMaxWidth()) { Text("重設模擬交易資料") }
                   }
               }
@@ -4345,11 +4468,11 @@ jobs:
                       Column {
                           OutlinedTextField(
                               value = s, onValueChange = { s = it.uppercase() }, singleLine = true,
-                              placeholder = { Text("代號或公司名，例如 AAPL、apple") },
+                              placeholder = { Text("搜尋") },
                           )
-                          if (searching) Text("搜尋中…", color = C.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
-                          else if (searchFailed) Text("搜尋失敗，可直接輸入已知代號", color = C.sub, fontSize = 12.sp)
-                          else if (s.trim().length >= 2 && results.isEmpty() && search != null) Text("沒有搜尋結果，可直接輸入代號", color = C.sub, fontSize = 12.sp)
+                          if (searching) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+                          else if (searchFailed) Text("搜尋失敗", color = C.sub, fontSize = 12.sp)
+                          else if (s.trim().length >= 2 && results.isEmpty() && search != null) Text("無結果", color = C.sub, fontSize = 12.sp)
                           for ((sym, name) in results.take(6)) {
                               Row(Modifier.fillMaxWidth().clickable { onPick(sym) }.padding(vertical = 8.dp)) {
                                   Text(sym, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, modifier = Modifier.padding(end = 10.dp))
@@ -4516,7 +4639,7 @@ jobs:
                   val quoteTime = q?.marketTime ?: 0L
                   val age = ((now - quoteTime).coerceAtLeast(0L) / 1000L)
                   val quoteStamp = remember(quoteTime) { if (quoteTime > 0) SimpleDateFormat("MM/dd HH:mm:ss", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("America/New_York") }.format(Date(quoteTime)) + " ET" else "未知" }
-                  Text("Yahoo · $quoteStamp" + if (quoteTime == 0L) " · 無時間戳" else if (age <= 120L) " · ${age}s 前" else " · 非新鮮報價", color = if (!TradeChecks.fresh(quoteTime, now)) Orange else C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                  Text("$quoteStamp" + if (quoteTime == 0L) " · 無時間戳" else if (age <= 120L) " · ${age}s 前" else " · 未更新", color = if (!TradeChecks.fresh(quoteTime, now)) Orange else C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
                   if (vm.selectingTradeSymbol) Text("正在切換交易標的，暫停下單…", color = Orange, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
                   if (vm.orderUncertain && vm.useSchwab) Text("委託狀態待核對 · 新單已鎖定", color = Orange, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
                   Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -4613,8 +4736,7 @@ jobs:
               val stamp = remember(vm.chartUpdatedAt) {
                   if (vm.chartUpdatedAt == 0L) "尚未更新" else SimpleDateFormat("MM/dd HH:mm:ss", Locale.US).format(Date(vm.chartUpdatedAt))
               }
-              Text("Yahoo Finance · 美東正常交易時段 · " + vm.tf.label + " · " + vm.candles.size + " 根", color = C.sub, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
-              Text(if (vm.chartLoading) "更新中 · " + stamp else (vm.chartError?.let { (if (vm.candles.isNotEmpty()) "保留快取 · " else "") + it } ?: "資料更新（裝置時間） $stamp"), color = if (vm.chartError != null) Orange else C.sub, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+              Text(if (vm.chartLoading) "更新中 · " + stamp else (vm.chartError?.let { (if (vm.candles.isNotEmpty()) "保留快取 · " else "") + it } ?: "$stamp"), color = if (vm.chartError != null) Orange else C.sub, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
           }
 
           @Composable
@@ -4631,7 +4753,6 @@ jobs:
                   title = { Text("自訂 K 線週期") },
                   text = {
                       Column(Modifier.verticalScroll(rememberScrollState())) {
-                          Text("選擇詳情及交易頁顯示的週期，至少保留一種。設定會自動儲存。", color = C.sub, fontSize = 12.sp)
                           for (t in TF.entries) {
                               Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                   Text(t.label, modifier = Modifier.weight(1f))
@@ -4686,7 +4807,6 @@ jobs:
               var confirmedRef by remember(vm.symbol, vm.accountRevision) { mutableStateOf(0.0) }
 
               val limit = priceText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
-              val bookValid = !vm.useSchwab && q != null && ExecutionModel.hasBook(q, clock)
               val marketRef = if (!vm.useSchwab && q != null) ExecutionModel.price(q, buy, clock) else last
               val ref = if (limitMode || stopMode) (limit ?: last) else marketRef
               val qty = if (amountMode) ExecutionModel.wholeShares(amountText.toDoubleOrNull() ?: 0.0, ref) else qtyText.toIntOrNull() ?: 0
@@ -4720,18 +4840,17 @@ jobs:
                       Pill("限價", limitMode) { limitMode = true; stopMode = false }
                       Pill("停損", stopMode) { stopMode = true; limitMode = false; ext = false }
                   }
-                  if (limitMode || stopMode) NumField(priceText, { priceText = it }, if (stopMode) "停損觸發價（觸發後市價成交）" else "限價", Modifier.fillMaxWidth())
+                  if (limitMode || stopMode) NumField(priceText, { priceText = it }, if (stopMode) "觸發價" else "限價", Modifier.fillMaxWidth())
                   else Column(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(12.dp)) {
-                      Text("市價（成交價可能不同）", color = C.sub, fontSize = 11.sp)
+                      Text("市價", color = C.sub, fontSize = 11.sp)
                       Text("≈ " + (if (marketRef > 0) fmtPrice(marketRef) else "--"), fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                      if (!vm.useSchwab) Text(if (bookValid) (if (buy) "依 Ask 賣價估算" else "依 Bid 買價估算") else "無有效買賣價差 · 依最近成交價估算", color = C.sub, fontSize = 11.sp)
                   }
 
                   if (limitMode) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                       Pill("最新價", false) { if (last > 0) priceText = fmtPrice(last) }
-                      if ((q?.bid ?: 0.0) > 0) Pill("Bid", false) { priceText = fmtPrice(q!!.bid) }
-                      if ((q?.ask ?: 0.0) > 0) Pill("Ask", false) { priceText = fmtPrice(q!!.ask) }
-                      if ((q?.bid ?: 0.0) > 0 && (q?.ask ?: 0.0) > 0) Pill("中間價", false) { priceText = fmtPrice((q!!.bid + q.ask) / 2.0) }
+                      vm.bids.firstOrNull()?.let { b -> Pill("Bid", false) { priceText = fmtPrice(b.price) } }
+                      vm.asks.firstOrNull()?.let { a -> Pill("Ask", false) { priceText = fmtPrice(a.price) } }
+                      if (vm.bids.isNotEmpty() && vm.asks.isNotEmpty()) Pill("中間價", false) { priceText = fmtPrice((vm.bids.first().price + vm.asks.first().price) / 2.0) }
                   }
                   Row { Pill("股數", !amountMode) { if (amountMode) { qtyText = qty.toString(); amountMode = false } }; Pill("金額 USD", amountMode) { if (!amountMode) { amountText = if (qty > 0 && ref > 0) String.format(Locale.US, "%.2f", qty * ref) else ""; amountMode = true } } }
                   if (amountMode) {
@@ -4800,7 +4919,7 @@ jobs:
                   }
                   val withinBudget = if (buy) ref > 0 && ref * qty <= avail + 1e-6 else qty <= held
                   if (qty > 0 && !withinBudget && !vm.useSchwab) Text(if (buy) "可用資金不足（已扣除掛單保留）" else "可賣股數不足（已扣除掛單保留）", color = Orange, fontSize = 12.sp)
-                  if (!vm.useSchwab && !fresh) Text(if (limitMode) "行情未更新 · 限價單將等待新行情，不會以舊價成交" else "行情未更新 · 暫停市價／停損下單", color = Orange, fontSize = 12.sp)
+                  if (!vm.useSchwab && !fresh) Text(if (limitMode) "等待新行情" else "行情未更新 · 下單暫停", color = Orange, fontSize = 12.sp)
                   val canSubmit = (vm.useSchwab || fresh || limitMode) && !blocked && qty > 0 && (!(limitMode || stopMode) || limit != null) && !vm.busy && (vm.useSchwab || withinBudget)
                   Button(
                       onClick = {
@@ -4867,29 +4986,22 @@ jobs:
 
           @Composable
           private fun OrderBookView(vm: AppVM) {
-              val q = vm.quote
               val ud = LocalUpDown.current
-              val bid = q?.bid?.takeIf { it.isFinite() && it > 0 }
-              val ask = q?.ask?.takeIf { it.isFinite() && it > 0 }
-              Column(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(10.dp)) {
-                  Text("買賣報價 · Yahoo（非 Level 2）", fontSize = 11.sp, color = C.sub)
-                  var bookClock by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
-                  LaunchedEffect(Unit) { while (true) { bookClock = System.currentTimeMillis(); delay(1000) } }
-                  if (bid != null || ask != null) Text(if (q != null && ExecutionModel.hasBook(q, bookClock)) "有效雙邊報價" else "報價時間未確認或已過期 · 僅供參考", fontSize = 10.sp, color = C.sub)
-                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                      Column(Modifier.weight(1f).clickable(enabled = bid != null) { bid?.let { vm.pickedPrice = it } }.padding(vertical = 8.dp)) {
-                          Text("Bid 買價", color = C.sub, fontSize = 11.sp)
-                          Text(bid?.let { fmtPrice(it) } ?: "--", color = ud.first, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                          Text(q?.bidSize?.takeIf { it > 0 }?.let { fmtQty(it) } ?: "--", color = C.sub, fontSize = 11.sp)
-                      }
-                      Column(Modifier.weight(1f).clickable(enabled = ask != null) { ask?.let { vm.pickedPrice = it } }.padding(vertical = 8.dp)) {
-                          Text("Ask 賣價", color = C.sub, fontSize = 11.sp)
-                          Text(ask?.let { fmtPrice(it) } ?: "--", color = ud.second, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                          Text(q?.askSize?.takeIf { it > 0 }?.let { fmtQty(it) } ?: "--", color = C.sub, fontSize = 11.sp)
-                      }
+              val bids = vm.bids
+              val asks = vm.asks
+              val maxSize = (bids + asks).maxOfOrNull { it.size }?.coerceAtLeast(1.0) ?: 1.0
+              Column(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(8.dp)) {
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                      Text("買賣盤", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                      if (!vm.useSchwab) Text("模擬", fontSize = 10.sp, color = C.sub)
                   }
-                  if (bid != null && ask != null && ask >= bid) Text("價差 $" + fmtPrice(ask - bid) + " · " + String.format(Locale.US, "%.3f%%", (ask - bid) / ((ask + bid) / 2) * 100), fontSize = 11.sp, color = C.sub)
-                  else Text("買賣報價未提供，不使用估算五檔", fontSize = 10.sp, color = C.sub)
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                      Text("價格", color = C.sub, fontSize = 10.sp)
+                      Text("數量", color = C.sub, fontSize = 10.sp)
+                  }
+                  for (l in asks.asReversed()) BookRow(l, maxSize, ud.second) { vm.pickedPrice = l.price }
+                  Text(vm.quote?.last?.takeIf { it > 0 }?.let { fmtPrice(it) } ?: "--", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 7.dp))
+                  for (l in bids) BookRow(l, maxSize, ud.first) { vm.pickedPrice = l.price }
               }
           }
 
@@ -4945,8 +5057,7 @@ jobs:
                               }
                           }
                           TradeBottom.TAPE -> {
-                              Text("Yahoo 報價變動紀錄，非逐筆成交明細", color = C.sub, fontSize = 11.sp)
-                              if (vm.tape.isEmpty()) Text("等待成交資料…（價格變動時會出現在這裡）", color = C.sub, fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp))
+                              if (vm.tape.isEmpty()) Text("尚無報價變動", color = C.sub, fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp))
                               for (e in vm.tape.take(30)) {
                                   Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                       Text(tapeFmt.format(Date(e.t)), color = C.sub, fontSize = 12.sp, modifier = Modifier.weight(1f))
@@ -5032,7 +5143,6 @@ jobs:
                                   Switch(key in vm.indicators, { vm.toggleIndicator(key) }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
                               }
                           }
-                          Text("均線需要足夠歷史資料；日線、週線、月線的 EMA576／676 最準確。", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
                       }
                   },
                   confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
@@ -5049,23 +5159,32 @@ jobs:
               val live = remember { vm.useSchwab }
               var fraction by remember(p.symbol) { mutableStateOf(1.0) }
               var confirmationQty by remember { mutableStateOf<Pair<Double, Int>?>(null) }
-              var daily by remember(p.symbol) { mutableStateOf<app.schwabtrader.Quote?>(null) }
+              androidx.compose.runtime.DisposableEffect(vm, p.symbol) {
+                  vm.setPositionQuoteSymbol(p.symbol)
+                  onDispose { vm.setPositionQuoteSymbol(null) }
+              }
+              val daily = vm.positionQuote(p.symbol)
+              var quoteClock by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
+              LaunchedEffect(p.symbol) { while (true) { quoteClock = System.currentTimeMillis(); delay(1000) } }
               LaunchedEffect(p.symbol) {
                   while (true) {
-                      try { vm.yahoo.quote(p.symbol)?.takeIf { it.symbol == p.symbol }?.let { daily = app.schwabtrader.MarketIntegrity.choose(daily, it) } }
+                      try { vm.refreshPositionQuote(p.symbol) }
                       catch (e: kotlinx.coroutines.CancellationException) { throw e }
                       catch (_: Exception) { }
-                      delay(15000)
+                      delay(if (vm.yahooLive) 15000L else 3000L)
                   }
               }
               if (revision != vm.accountRevision || live != vm.useSchwab) { LaunchedEffect(Unit) { onDismiss() }; return }
               val sellable = vm.sellableShares(p.symbol)
               val qty = app.schwabtrader.MarketIntegrity.sellQuantity(sellable, fraction)
-              val last = daily?.last?.takeIf { it > 0 } ?: (if (p.qty != 0.0) p.value / p.qty else 0.0)
-              val sellRef = if (!live) daily?.let { ExecutionModel.price(it, false) }?.takeIf { it > 0 } ?: last else last
+              val last = daily?.last?.takeIf { it.isFinite() && it > 0 } ?: 0.0
+              val sellRef = last
               val cost = p.avg * p.qty
-              val pct = if (cost > 0) p.pl / cost * 100 else 0.0
-              val canSell = qty > 0 && qty <= sellable && !vm.busy && (!live || (vm.tradingEnabled && !vm.authBlocked && !vm.orderUncertain))
+              val marketValue = if (last > 0) p.qty * last else p.value
+              val pnl = marketValue - cost
+              val pct = if (cost > 0) pnl / cost * 100 else 0.0
+              val fresh = TradeChecks.fresh(daily?.marketTime ?: 0L, quoteClock)
+              val canSell = fresh && last > 0 && qty > 0 && qty <= sellable && !vm.busy && (!live || (vm.tradingEnabled && !vm.authBlocked && !vm.orderUncertain))
               androidx.compose.material3.ModalBottomSheet(onDismissRequest = onDismiss, containerColor = C.card, sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
                   Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                       Row(verticalAlignment = Alignment.CenterVertically) {
@@ -5073,26 +5192,27 @@ jobs:
                           TextButton(onClick = { onDismiss(); vm.openDetail(p.symbol) }) { Text("走勢 ›") }
                       }
                       Text("持倉市值 USD", color = C.sub, fontSize = 12.sp)
-                      Text(fmtMoney(p.value), fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                      Text(fmtSigned(p.pl) + " (" + fmtPct(pct) + ")", color = pnlColor(p.pl, ud), fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                      Text(fmtMoney(marketValue), fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                      Text(fmtSigned(pnl) + " (" + fmtPct(pct) + ")", color = pnlColor(pnl, ud), fontSize = 18.sp, fontWeight = FontWeight.Medium)
                       PositionPair("持有股數", fmtQty(p.qty), "平均成本", fmtPrice(p.avg))
                       if (!live && sellable < p.qty) Text("可賣 ${fmtQty(sellable)} 股 · 掛單保留 ${fmtQty(p.qty - sellable)} 股", color = Orange, fontSize = 12.sp)
-                      PositionPair("持倉總成本", fmtMoney(cost), "現價／估算", if (last > 0) fmtPrice(last) else "--")
+                      PositionPair("持倉總成本", fmtMoney(cost), "現價", if (last > 0) fmtPrice(last) else "--")
                       androidx.compose.material3.HorizontalDivider(color = C.border)
                       Text("當日詳情", fontWeight = FontWeight.Bold)
-                      PositionPair("今日持倉損益", fmtSigned(p.dayPl), "今日漲跌幅", fmtPct(p.dayPlPct))
+                      PositionPair("今日持倉損益", daily?.takeIf { it.close > 0 && last > 0 }?.let { fmtSigned((last - it.close) * p.qty) } ?: "--", "今日漲跌幅", daily?.let { fmtPct(it.changePct) } ?: "--")
                       fun price(v: Double?) = if (v != null && v > 0) fmtPrice(v) else "--"
                       PositionPair("開盤", price(daily?.open), "昨收", price(daily?.close))
                       PositionPair("最高", price(daily?.high), "最低", price(daily?.low))
                       Text("成交量 " + (daily?.let { fmtVol(it.volume) } ?: "--") + " · " + (daily?.marketTime?.takeIf { it > 0 }?.let { SimpleDateFormat("MM/dd HH:mm", Locale.US).format(Date(if (it < 100000000000L) it * 1000 else it)) } ?: "行情尚未更新"), color = C.sub, fontSize = 11.sp)
                       androidx.compose.material3.HorizontalDivider(color = C.border)
-                      Text("市價賣出 · 依可賣股數", fontWeight = FontWeight.Bold)
+                      Text("市價賣出", fontWeight = FontWeight.Bold)
+                      PositionPair("市價", if (sellRef > 0) fmtPrice(sellRef) else "--", "行情", if (fresh) "即時" else "未更新")
                       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                           for (f in listOf(0.25, 0.5, 0.75, 1.0)) {
                               OutlinedButton(onClick = { fraction = f }, modifier = Modifier.weight(1f), enabled = !vm.busy) { Text((f*100).toInt().toString()+"%", fontSize = 12.sp, color = if (fraction == f) ud.second else C.sub) }
                           }
                       }
-                      PositionPair("賣出股數", qty.toString(), "預估金額", if (sellRef > 0) fmtMoney(qty * sellRef) else "--")
+                      PositionPair("賣出股數", qty.toString(), "預估金額 USD", if (sellRef > 0) fmtMoney(qty * sellRef) else "--")
                       if (last > 0 && qty > 0 && p.avg > 0) PositionPair("預估實現損益", fmtSigned((sellRef - p.avg) * qty), "剩餘股數", fmtQty(p.qty - qty))
                       if (!live && qty > sellable) Text("請先取消相關掛單，或降低賣出比例。", color = Orange, fontSize = 12.sp)
                       if (live) Text("嘉信真實交易 · 仍需確認", color = Orange, fontSize = 12.sp)
@@ -5140,7 +5260,7 @@ jobs:
           cat > 'app/src/main/res/values/strings.xml' <<'__EOF__'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="app_name">Schwab Trader 9.0.0</string>
+              <string name="app_name">Schwab Trader 9.2.0</string>
           </resources>
           __EOF__
           mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
@@ -5373,7 +5493,13 @@ jobs:
               var periods by remember { mutableStateOf(false) }
               var indicators by remember { mutableStateOf(false) }
               var full by remember { mutableStateOf(false) }
-              var section by remember(vm.symbol) { mutableStateOf("行情") }
+              var section by remember(vm.symbol) { mutableStateOf("概況") }
+              var profile by remember(vm.symbol) { mutableStateOf<CompanyProfile?>(null) }
+              LaunchedEffect(vm.symbol) {
+                  val symbol = vm.symbol
+                  val loaded = vm.yahoo.companyProfile(symbol)
+                  if (vm.symbol == symbol) profile = loaded
+              }
               val stamp = remember(q?.marketTime) {
                   q?.marketTime?.takeIf { it > 0 }?.let { SimpleDateFormat("MM/dd HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("America/New_York") }.format(Date(it)) + " ET" } ?: "時間未知"
               }
@@ -5385,7 +5511,6 @@ jobs:
                       TextButton(onClick = { vm.goBack() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("‹ 返回") }
                       Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
                           Text(vm.symbol, fontWeight = FontWeight.Bold, fontSize = 20.sp, maxLines = 1)
-                          Text("股票詳情", fontSize = 11.sp, color = C.sub)
                       }
                       if (!vm.symbol.startsWith("^")) TextButton(onClick = { vm.toggleFavorite(vm.symbol) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
                           Text(if (vm.symbol in vm.watchlist) "★" else "☆", color = if (vm.symbol in vm.watchlist) Color(0xFFF0B90B) else C.sub, fontSize = 24.sp)
@@ -5396,38 +5521,37 @@ jobs:
                   Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                       Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
                           Text(name, color = C.sub, fontSize = 14.sp)
+                          val tags = profile?.let { listOf(it.sector, it.industry, it.category).filter { v -> v.isNotBlank() }.map { v -> sectorLabel(v) }.distinct() }.orEmpty()
+                          if (tags.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                              for (tag in tags.take(2)) Text(tag, color = C.sub, fontSize = 11.sp, maxLines = 1, modifier = Modifier.weight(1f, fill = false).background(C.card2, RoundedCornerShape(5.dp)).padding(horizontal = 6.dp, vertical = 3.dp))
+                          }
                           Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                               Text(q?.let { fmtPrice(it.last) } ?: "--", fontSize = 36.sp, fontWeight = FontWeight.Bold)
                               Text(q?.currency.orEmpty(), color = C.sub, fontSize = 12.sp)
                           }
                           Text(q?.let { fmtSigned(it.change) + "  (" + fmtPct(it.changePct) + ")" } ?: "尚無報價", color = changeColor, fontSize = 16.sp, fontWeight = FontWeight.Medium)
                           Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                              Text("Yahoo · " + stamp + (if (vm.quoteLoading) " · 更新中" else ""), color = C.sub, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                              Text(stamp + (if (vm.quoteLoading) " · 更新中" else ""), color = C.sub, fontSize = 11.sp, modifier = Modifier.weight(1f))
                               TextButton(onClick = { vm.requestQuoteRefresh(true); vm.retryChart() }, enabled = !vm.quoteLoading) { Text("更新") }
                           }
                           vm.quoteError?.let { Text(it + if (q != null) "（保留上次報價）" else "", color = Color(0xFFFFB020), fontSize = 12.sp) }
-                          if (vm.symbol.startsWith("^")) Text("市場指數 · 不可直接下單", color = C.sub, fontSize = 12.sp)
                       }
                       CardBox(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
                           Text("價格走勢", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                           if (!full) ChartPanel(vm, vm.chartHeight, { periods = true }, { indicators = true }, { full = true }) else Spacer(Modifier.height(vm.chartHeight.dp))
                       }
                       Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-                          for (mode in listOf("行情", "分析", "持倉")) Pill(mode, section == mode) { section = mode }
+                          for (mode in listOf("概況", "分析", "持倉")) Pill(mode, section == mode) { section = mode }
                       }
-                      if (section == "行情") CardBox(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                          Text("行情數據", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                          DetailPair("開盤", price(q?.open), "昨收", price(q?.close))
-                          DetailPair("最高", price(q?.high), "最低", price(q?.low))
-                          DetailPair("成交量", q?.volume?.takeIf { it > 0 }?.let { fmtVol(it) } ?: "--", "交易所", q?.exchange?.ifBlank { "--" } ?: "--")
+                      if (section == "概況") CardBox(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                          Text("概況", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                          OverviewGrid(q, profile, vm.symbol.startsWith("^"))
                           val dayRange = q?.let { ProAnalytics.rangePosition(it.last, it.low, it.high) }
                           if (dayRange != null && q != null) {
                               Text("當日價格區間", color = C.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
                               LinearProgressIndicator(progress = { dayRange }, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).height(5.dp), color = changeColor, trackColor = C.card2)
                               Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text(fmtPrice(q.low), color = C.sub, fontSize = 11.sp); Text(fmtPrice(q.high), color = C.sub, fontSize = 11.sp) }
                           }
-                          DetailPair("開盤至現價", q?.let { ProAnalytics.returnPct(it.last, it.open) }?.let { fmtPct(it) } ?: "--", "日內高低差", q?.let { ProAnalytics.returnPct(it.high, it.low) }?.let { fmtPct(it) } ?: "--")
-                          DetailPair("52 週高點", price(q?.high52), "52 週低點", price(q?.low52))
                           val low = q?.low52 ?: 0.0; val high = q?.high52 ?: 0.0
                           if (q != null && low > 0 && high > low) {
                               val progress = ((q.last - low) / (high - low)).coerceIn(0.0, 1.0).toFloat()
@@ -5436,15 +5560,18 @@ jobs:
                           }
                       }
                       if (section == "分析") {
+                          if (!vm.symbol.startsWith("^")) CardBox(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                              Text("基本面", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                              FundamentalsGrid(profile)
+                          }
                           ResearchPanel(vm)
                           PriceAlertsPanel(vm, vm.symbol)
                       }
-                      if (section == "行情" && !vm.symbol.startsWith("^")) CardBox(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                          Text("買賣報價", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                          DetailPair("Bid", price(q?.bid), "Ask", price(q?.ask))
-                          val bid = q?.bid ?: 0.0; val ask = q?.ask ?: 0.0
+                      if (section == "概況" && !vm.symbol.startsWith("^")) CardBox(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                          Text(if (vm.useSchwab) "買賣報價" else "買賣報價 · 模擬", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                          val bid = vm.bids.firstOrNull()?.price ?: 0.0; val ask = vm.asks.firstOrNull()?.price ?: 0.0
+                          DetailPair("Bid", price(bid), "Ask", price(ask))
                           DetailPair("買賣價差", if (bid > 0 && ask >= bid) fmtPrice(ask - bid) else "--", "價差比例", if (bid > 0 && ask >= bid) String.format(Locale.US, "%.3f%%", (ask - bid) / ((ask + bid) / 2) * 100) else "--")
-                          Text("僅顯示來源提供的報價，沒有資料不估算。", color = C.sub, fontSize = 11.sp)
                       }
                       val position = vm.positions.firstOrNull { it.symbol == vm.symbol }
                       if (section == "持倉") CardBox(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
@@ -5483,6 +5610,53 @@ jobs:
               Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                   Column(Modifier.weight(1f)) { Text(left, color = C.sub, fontSize = 12.sp); Text(lv, fontWeight = FontWeight.Medium, fontSize = 15.sp) }
                   Column(Modifier.weight(1f)) { Text(right, color = C.sub, fontSize = 12.sp); Text(rv, fontWeight = FontWeight.Medium, fontSize = 15.sp) }
+              }
+          }
+
+          @Composable
+          private fun MetricGrid(items: List<Pair<String, String>>) {
+              items.chunked(3).forEach { cells ->
+                  Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                      cells.forEach { (label, value) ->
+                          Column(Modifier.weight(1f)) {
+                              Text(label, color = C.sub, fontSize = 11.sp, maxLines = 1)
+                              Text(value, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                          }
+                      }
+                      repeat(3 - cells.size) { Spacer(Modifier.weight(1f)) }
+                  }
+              }
+          }
+          @Composable
+          private fun FundamentalsGrid(p: CompanyProfile?) {
+              val fund = p?.isFund == true
+              val metrics = OverviewMetrics
+              val size = (if (fund) "基金規模" else "總市值") to (p?.sizeText() ?: "--")
+              if (fund) {
+                  MetricGrid(listOf(size, "收益率" to metrics.ratio(p?.dividendYield), "費用率" to metrics.ratio(p?.expenseRatio)))
+              } else {
+                  MetricGrid(listOf(size, "總股本" to metrics.compact(p?.shares), "流通股本" to metrics.compact(p?.floatShares),
+                      "本益比 TTM" to metrics.number(p?.trailingPE), "預估本益比" to metrics.number(p?.forwardPE), "股價淨值比" to metrics.number(p?.priceToBook),
+                      "EPS TTM" to metrics.number(p?.eps), "殖利率" to metrics.ratio(p?.dividendYield), "Beta" to metrics.number(p?.beta)))
+              }
+              val industry = p?.let { if (fund) it.category.ifBlank { it.industry } else it.industry }.orEmpty()
+              if (!fund) DetailPair("板塊", p?.sector?.takeIf { it.isNotBlank() }?.let { sectorLabel(it) } ?: "--", "類股", industry.takeIf { it.isNotBlank() }?.let { sectorLabel(it) } ?: "--")
+              else Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                  Text("基金分類", color = C.sub, fontSize = 11.sp)
+                  Text(industry.ifBlank { "--" }, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+              }
+          }
+          @Composable
+          private fun OverviewGrid(q: Quote?, p: CompanyProfile?, index: Boolean) {
+              val m = OverviewMetrics
+              val volume = q?.volume?.takeIf { it > 0 }
+              MetricGrid(listOf("最高" to price(q?.high), "開盤" to price(q?.open), "成交量" to m.compact(volume),
+                  "最低" to price(q?.low), "昨收" to price(q?.close), "估計成交額" to m.compact(m.estimatedValue(q?.last, volume)),
+                  "52週最高" to price(q?.high52), "52週最低" to price(q?.low52), "振幅" to m.ratio(m.amplitude(q?.high, q?.low, q?.close)),
+                  "換手率" to m.ratio(m.turnover(volume, p?.floatShares)), "日均量" to m.compact(p?.averageVolume), "交易所" to (q?.exchange?.ifBlank { "--" } ?: "--")))
+              if (!index) {
+                  HorizontalDivider(Modifier.padding(top = 12.dp), color = C.border)
+                  FundamentalsGrid(p)
               }
           }
           __EOF__
@@ -5602,16 +5776,16 @@ jobs:
               val ud = LocalUpDown.current
               Column(Modifier.fillMaxSize()) {
                   Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                      Column(Modifier.weight(1f)) { Text("市場熱門股", fontSize = 23.sp, fontWeight = FontWeight.Bold); Text("美股 · Yahoo 篩選候選池", color = C.sub, fontSize = 12.sp) }
+                      Column(Modifier.weight(1f)) { Text("市場熱門股", fontSize = 23.sp, fontWeight = FontWeight.Bold); Text("美股", color = C.sub, fontSize = 12.sp) }
                       TextButton(onClick = { vm.refreshHot(true) }, enabled = !vm.hotLoading) { Text("更新") }
                       AccountChip(vm)
                   }
                   if (vm.hotLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
                   if (snap != null) {
                       val time = remember(snap.fetchedAt) { SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = TimeZone.getTimeZone("America/New_York") }.format(Date(snap.fetchedAt)) }
-                      Text("交易日 ${snap.sessionDate} ET · 擷取 $time ET · ${snap.rows.size} 檔 · 榜單 ${snap.successful.size}/${snap.expected}", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-                      if (snap.sessionDate != HotRanking.session(System.currentTimeMillis())) Text("非今日美東日期，顯示最近取得的交易日", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
-                      if (snap.successful.size < snap.expected) Text("部分榜單未取得，排行不完整", color = Color(0xFFFFB020), fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                      Text("${snap.sessionDate} · $time ET · ${snap.rows.size} 檔", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                      if (snap.sessionDate != HotRanking.session(System.currentTimeMillis())) Text("上一交易日", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                      if (snap.successful.size < snap.expected) Text("部分榜單未更新", color = Color(0xFFFFB020), fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
                   }
                   vm.hotError?.let { Text(it + if (snap != null) "（保留上次榜單）" else "", color = Color(0xFFFFB020), fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
                   Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) { for (m in HotMode.entries) Pill(m.label, m == mode) { modeName = m.name } }
@@ -5622,14 +5796,6 @@ jobs:
                       Pill("僅自選", favoritesOnly) { favoritesOnly = !favoritesOnly }
                   }
                   Text("符合 ${ranked.size} 檔（最多 50）", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
-                  val explanation = when (mode) {
-                      HotMode.HEAT -> "綜合成交額估計、漲跌幅絕對值與相對均量"
-                      HotMode.ACTIVE -> "依現價 × 成交量估計成交額排序"
-                      HotMode.GAIN -> "正漲幅由高至低"
-                      HotMode.LOSS -> "負漲幅由低至高"
-                      HotMode.VOLUME -> "今日累計量 ÷ 三個月日均量 ≥ 1；非同時段比較"
-                  }
-                  Text(explanation + "；非完整市場排名或資金流向。", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp))
                   if (ranked.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { Text(if (vm.hotLoading) "載入榜單…" else "沒有符合條件的股票", color = C.sub) }
                   else LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 12.dp)) {
                       itemsIndexed(ranked, key = { _, r -> r.quote.symbol }) { index, r ->
@@ -5753,7 +5919,7 @@ jobs:
                       Text("到價提醒 · ${rows.count { !it.hit }} 個等待中", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                       if (symbol != null) TextButton(onClick = { target = vm.quote?.last?.let { fmtPrice(it) } ?: ""; editing = true }, enabled = vm.priceAlerts.size < 30) { Text("新增") }
                   }
-                  Text("僅 APP 在前景時每約 15 秒檢查；一次性提醒，不會自動交易。", color = C.sub, fontSize = 11.sp)
+                  Text("前景提醒", color = C.sub, fontSize = 11.sp)
                   for (a in rows) Row(Modifier.fillMaxWidth()) {
                       Text(a.symbol + (if (a.above) " ≥ " else " ≤ ") + fmtPrice(a.target) + (if (a.hit) " · 已觸發" else " · 等待中"), modifier = Modifier.weight(1f), fontSize = 13.sp)
                       TextButton(onClick = { vm.removeAlert(a.id) }) { Text("刪除") }
@@ -5778,7 +5944,6 @@ jobs:
               var draft by remember(symbol) { mutableStateOf("") }
               CardBox(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                   Text("技術摘要 · ${vm.tf.label}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                  Text("依目前圖表 ${stats.count} 根有效 K 線計算，可能含尚未收盤的 K 線；不是交易訊號。", color = C.sub, fontSize = 11.sp)
                   @Composable fun cell(label: String, value: String, modifier: Modifier) {
                       Column(modifier.padding(vertical = 7.dp)) { Text(label, color = C.sub, fontSize = 12.sp); Text(value, fontSize = 16.sp, fontWeight = FontWeight.Medium) }
                   }
@@ -5808,8 +5973,7 @@ jobs:
                       Text("研究筆記", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
                       TextButton(onClick = { draft = note; editing = true }) { Text(if (note.isBlank()) "新增" else "編輯") }
                   }
-                  Text(note.ifBlank { "記錄觀察理由、財報重點或自己的交易計畫。" }, color = if (note.isBlank()) C.sub else C.text, fontSize = 13.sp)
-                  Text("只儲存在這台裝置，不會送到 Yahoo 或嘉信。", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
+                  Text(note.ifBlank { "尚無筆記" }, color = if (note.isBlank()) C.sub else C.text, fontSize = 13.sp)
               }
               if (editing) AlertDialog(onDismissRequest = { editing = false }, title = { Text("$symbol 研究筆記") }, text = {
                   OutlinedTextField(draft, { draft = it.take(4000) }, minLines = 4, maxLines = 8, modifier = Modifier.fillMaxWidth(), supportingText = { Text("${draft.length}/4000") })
@@ -5984,7 +6148,6 @@ jobs:
                       val fmt = java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.US)
                       Text(fmt.format(java.util.Date(first.time)) + " — " + fmt.format(java.util.Date(last.time)), color = C.sub, fontSize = 11.sp)
                   }
-                  Text("僅紀錄 APP 使用期間、全部持倉皆有新鮮行情的估值；最多每五分鐘一筆。非券商歷史報酬，空白期間未補值。", color = C.sub, fontSize = 11.sp)
               }
           }
           __EOF__
@@ -6080,8 +6243,18 @@ jobs:
               fun hasBook(q: Quote, now: Long = System.currentTimeMillis()): Boolean =
                   q.bookTime > 0 && now - q.bookTime in -5_000L..15_000L &&
                   q.bid.isFinite() && q.ask.isFinite() && q.bid > 0.0 && q.ask >= q.bid
-              fun price(q: Quote, buy: Boolean, now: Long = System.currentTimeMillis()): Double =
-                  if (hasBook(q, now)) (if (buy) q.ask else q.bid) else q.last
+              // Paper fills use the latest market trade, not fabricated depth.
+              fun price(q: Quote, buy: Boolean, now: Long = System.currentTimeMillis()): Double = q.last
+              fun simulatedBook(symbol: String, price: Double, now: Long = System.currentTimeMillis()): Pair<List<BookLevel>, List<BookLevel>> {
+                  if (!price.isFinite() || price <= 0) return emptyList<BookLevel>() to emptyList()
+                  val unit = if (price < 1.0) 10000.0 else 100.0
+                  fun round(x: Double) = kotlin.math.round(x * unit) / unit
+                  val tick = maxOf(1.0 / unit, round(price * .0007))
+                  val random = kotlin.random.Random(symbol.hashCode() + (now / 3000L).toInt())
+                  val bids = (0 until 8).map { BookLevel(round(price - tick * (it + 1)), (100 + random.nextInt(1200)).toDouble()) }.filter { it.price > 0 && it.price < price }
+                  val asks = (0 until 8).map { BookLevel(round(price + tick * (it + 1)), (100 + random.nextInt(1200)).toDouble()) }.filter { it.price > price }
+                  return bids to asks
+              }
               fun eligible(type: String, buy: Boolean, threshold: Double, last: Double, execution: Double): Boolean {
                   if (!last.isFinite() || last <= 0 || !execution.isFinite() || execution <= 0) return false
                   return when (type) {
@@ -6107,11 +6280,21 @@ jobs:
               private val now = Instant.parse("2026-12-14T15:00:00Z").toEpochMilli()
               private val q = Quote("NVDA", last = 100.0, bid = 99.0, ask = 101.0, marketTime = now, bookTime = now)
               @Test fun spreadAndFallback() {
-                  assertEquals(101.0, ExecutionModel.price(q, true, now), .001)
-                  assertEquals(99.0, ExecutionModel.price(q, false, now), .001)
+                  assertEquals(100.0, ExecutionModel.price(q, true, now), .001)
+                  assertEquals(100.0, ExecutionModel.price(q, false, now), .001)
                   assertEquals(100.0, ExecutionModel.price(q, true, now + 16000), .001)
                   assertEquals(100.0, ExecutionModel.price(q.copy(bid = 102.0), false, now), .001)
                   assertEquals(100.0, ExecutionModel.price(q.copy(bookTime = 0), true, now), .001)
+              }
+              @Test fun simulatedDepth() {
+                  val (bids, asks) = ExecutionModel.simulatedBook("NVDA", 100.0, now)
+                  assertEquals(8, bids.size); assertEquals(8, asks.size)
+                  assertTrue(bids.zipWithNext().all { (a,b) -> a.price > b.price })
+                  assertTrue(asks.zipWithNext().all { (a,b) -> a.price < b.price })
+                  assertTrue(bids.all { it.price < 100 && it.size > 0 })
+                  assertTrue(asks.all { it.price > 100 && it.size > 0 })
+                  assertTrue(ExecutionModel.simulatedBook("NVDA", Double.NaN, now).first.isEmpty())
+                  assertEquals(100.0, ExecutionModel.price(q, false, now), .001)
               }
               @Test fun limitAndStop() {
                   assertFalse(ExecutionModel.eligible("LIMIT", true, 100.0, 100.0, 101.0))
@@ -6138,11 +6321,34 @@ jobs:
               }
           }
           __EOF__
-          grep -F 'versionName = "9.0.0"' app/build.gradle.kts
-          grep -F 'versionCode = 15' app/build.gradle.kts
+          cat > 'app/src/test/java/app/schwabtrader/CompanyProfileTest.kt' <<'__EOF__'
+          package app.schwabtrader
+          import org.junit.Assert.*
+          import org.junit.Test
+          class CompanyProfileTest {
+              @Test fun sizesAndLabels() {
+                  assertEquals("2.50兆 USD", CompanyProfile("EQUITY", size = 2.5e12, currency = "USD").sizeText())
+                  assertEquals("12.00億 USD", CompanyProfile("ETF", size = 1.2e9, currency = "USD").sizeText())
+                  assertTrue(CompanyProfile("ETF").isFund)
+                  assertFalse(CompanyProfile("EQUITY").isFund)
+                  assertEquals("--", CompanyProfile(size = Double.NaN).sizeText())
+                  assertEquals("半導體", sectorLabel("Semiconductors"))
+                  assertEquals("5.00%", OverviewMetrics.ratio(OverviewMetrics.turnover(50.0, 1000.0)))
+                  assertEquals("10.00%", OverviewMetrics.ratio(OverviewMetrics.amplitude(105.0, 95.0, 100.0)))
+                  assertEquals("--", OverviewMetrics.ratio(OverviewMetrics.turnover(50.0, null)))
+                  assertEquals("--", OverviewMetrics.compact(OverviewMetrics.estimatedValue(Double.NaN, 100.0)))
+                  assertEquals("-1.25", OverviewMetrics.number(-1.25))
+              }
+          }
+          __EOF__
+          grep -F 'suspend fun companyProfile' app/src/main/java/app/schwabtrader/YahooApi.kt
+          grep -F 'fun OverviewGrid' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
+          grep -F 'fun FundamentalsGrid' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
+          grep -F 'versionName = "9.2.0"' app/build.gradle.kts
+          grep -F 'versionCode = 17' app/build.gradle.kts
           grep -F 'HOT("熱門")' app/src/main/java/app/schwabtrader/Models.kt
           grep -F 'H4("4H", true)' app/src/main/java/app/schwabtrader/Models.kt
-          grep -F 'V9.0.0 · Build 15' app/src/main/java/app/schwabtrader/MainActivity.kt
+          grep -F 'V9.2.0 · Build 17' app/src/main/java/app/schwabtrader/MainActivity.kt
           grep -F 'fun unlockAdvanced' app/src/main/java/app/schwabtrader/AppVM.kt
           grep -F 'ModalBottomSheet' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
           grep -F 'private fun AdvancedSettingsScreen' app/src/main/java/app/schwabtrader/ui/SettingsScreen.kt
@@ -6153,6 +6359,10 @@ jobs:
           test -s app/src/main/java/app/schwabtrader/ProAnalytics.kt
           grep -F 'fun moveWatch' app/src/main/java/app/schwabtrader/AppVM.kt
           grep -F '區間最大回撤' app/src/main/java/app/schwabtrader/ui/EquityPanel.kt
+          grep -F 'val indexSymbols = listOf("^GSPC", "^DJI", "^IXIC", "SOXX")' app/src/main/java/app/schwabtrader/AppVM.kt
+          grep -F 'for (sym in vm.indexSymbols)' app/src/main/java/app/schwabtrader/ui/MarketsScreen.kt
+          grep -F 'fun simulatedBook' app/src/main/java/app/schwabtrader/ExecutionModel.kt
+          grep -F 'val daily = vm.positionQuote(p.symbol)' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
           find . -type f | sort
 
       - uses: actions/setup-java@v5
@@ -6192,19 +6402,19 @@ jobs:
           test -x "$tools/aapt2"
           "$tools/aapt2" dump badging "$apk" > apk-badging.txt
           head -n 5 apk-badging.txt
-          grep -F "package: name='app.schwabtrader' versionCode='15' versionName='9.0.0'" apk-badging.txt
-          grep -F "application-label:'Schwab Trader 9.0.0'" apk-badging.txt
+          grep -F "package: name='app.schwabtrader' versionCode='17' versionName='9.2.0'" apk-badging.txt
+          grep -F "application-label:'Schwab Trader 9.2.0'" apk-badging.txt
           "$tools/apksigner" verify --print-certs "$apk" > apk-signature.txt
           mkdir -p verified-release
-          name="SchwabTrader-v9.0.0-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
+          name="SchwabTrader-v9.2.0-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
           cp "$apk" "verified-release/$name"
           cp apk-badging.txt apk-signature.txt verified-release/
           (
             cd verified-release
             sha256sum "$name" > SHA256SUMS.txt
             {
-              echo "versionName=9.0.0"
-              echo "versionCode=15"
+              echo "versionName=9.2.0"
+              echo "versionCode=17"
               echo "applicationId=app.schwabtrader"
               echo "ref=$GITHUB_REF"
               echo "commit=$GITHUB_SHA"
@@ -6214,7 +6424,7 @@ jobs:
             } > BUILD-INFO.txt
           )
           {
-            echo '## Verified SchwabTrader V9.0.0'
+            echo '## Verified SchwabTrader V9.2.0'
             echo "- APK: $name"
             echo "- Branch/ref: $GITHUB_REF"
             echo "- Commit: $GITHUB_SHA"
@@ -6225,7 +6435,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: SchwabTrader-v9.0.0-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          name: SchwabTrader-v9.2.0-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: verified-release/
           if-no-files-found: error
           compression-level: 0
