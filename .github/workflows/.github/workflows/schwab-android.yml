@@ -177,6 +177,9 @@ jobs:
               val indexSymbols = listOf("^GSPC", "^DJI", "^IXIC")
               var chartOn by mutableStateOf(store.chartOn)
               var chartError by mutableStateOf<String?>(null)
+              var chartLine by mutableStateOf(store.chartLine)
+              var confirmOrders by mutableStateOf(store.confirmOrders)
+              val tape = mutableStateListOf<Tape>()
               var pickedPrice by mutableStateOf<Double?>(null)
               var orderSeq by mutableStateOf(0)
               private val candleCache = HashMap<String, List<Candle>>()
@@ -291,6 +294,7 @@ jobs:
                       val q = quote
                       if (q != null) {
                           val nq = q.withTick(t)
+                          if (nq.last > 0 && nq.last != q.last) pushTape(nq.last, nq.last > q.last)
                           quote = nq
                           val (b, a) = Paper.book(nq.symbol, nq.last)
                           bids = b
@@ -324,6 +328,8 @@ jobs:
 
               private suspend fun refreshQuote() {
                   val q = yahoo.quote(symbol) ?: return
+                  val prev = quote
+                  if (prev != null && prev.symbol == q.symbol && q.last > 0 && prev.last != q.last) pushTape(q.last, q.last > prev.last)
                   quote = q
                   val (b, a) = Paper.book(q.symbol, q.last)
                   bids = b
@@ -489,6 +495,7 @@ jobs:
                           symbol = r.first
                           store.lastSymbol = r.first
                           quote = r.second
+                          tape.clear()
                           candles = candleCache[r.first + "|" + tf.name] ?: emptyList()
                           chartError = null
                           val (b, a) = Paper.book(r.first, r.second.last)
@@ -514,6 +521,42 @@ jobs:
                   moverUp = up
                   movers = emptyList()
                   if (set != "WATCH") viewModelScope.launch { guarded { refreshMovers() } }
+              }
+
+              private fun pushTape(price: Double, up: Boolean) {
+                  tape.add(0, Tape(System.currentTimeMillis(), price, up))
+                  while (tape.size > 40) tape.removeAt(tape.size - 1)
+              }
+
+              suspend fun search(q: String): List<Pair<String, String>> = yahoo.search(q)
+
+              fun useLineChart(v: Boolean) {
+                  chartLine = v
+                  store.chartLine = v
+              }
+
+              fun updateConfirmOrders(v: Boolean) {
+                  confirmOrders = v
+                  store.confirmOrders = v
+              }
+
+              fun cancelAllOpen() {
+                  val open = orders.filter { it.cancelable }
+                  if (open.isEmpty()) return
+                  if (useSchwab) {
+                      val hash = store.accountHash ?: return
+                      viewModelScope.launch {
+                          guarded {
+                              for (o in open) schwab.cancelOrder(hash, o.id)
+                              message = "已送出取消 " + open.size + " 筆委託"
+                              schwabAccount()
+                          }
+                      }
+                  } else {
+                      for (o in open) paper.cancel(o.id)
+                      message = "已取消 " + open.size + " 筆委託"
+                      applyPaper()
+                  }
               }
 
               private fun saveWatch() {
@@ -563,7 +606,7 @@ jobs:
 
               // =============== orders ===============
 
-              fun submitOrder(buy: Boolean, qty: Int, limit: Double?, extended: Boolean, tp: Double?, sl: Double?) {
+              fun submitOrder(buy: Boolean, qty: Int, limit: Double?, extended: Boolean, tp: Double?, sl: Double?, stop: Double? = null) {
                   val q = quote
                   if (q == null || q.last <= 0) { message = "尚無報價"; return }
                   if (q.currency.isNotEmpty() && q.currency != "USD") { message = "目前僅支援美股與 ETF 下單（USD）"; return }
@@ -571,7 +614,7 @@ jobs:
                       if (!tradingEnabled) { message = "目前使用嘉信真實帳戶，請先在設定開啟「真實下單」"; return }
                       val hash = store.accountHash
                       if (hash == null) { message = "尚未取得嘉信帳戶"; return }
-                      val json = OrderBuilder.build(symbol, buy, qty, limit, extended, tp, sl)
+                      val json = OrderBuilder.build(symbol, buy, qty, limit, extended, tp, sl, stop)
                       viewModelScope.launch {
                           busy = true
                           guarded {
@@ -584,7 +627,7 @@ jobs:
                       }
                   } else {
                       try {
-                          message = paper.place(symbol, buy, qty, limit, tp, sl, q.last)
+                          message = paper.place(symbol, buy, qty, limit, tp, sl, q.last, stop)
                           orderSeq++
                           applyPaper()
                       } catch (e: IllegalStateException) {
@@ -944,7 +987,9 @@ jobs:
           data class Acct(val number: String, val hash: String)
 
           enum class Tab(val label: String) { MARKETS("行情"), TRADE("交易"), ASSETS("資產") }
-          enum class TradeBottom(val label: String) { POSITIONS("持倉"), OPEN("當前委託"), HISTORY("歷史委託") }
+          enum class TradeBottom(val label: String) { POSITIONS("持倉"), OPEN("當前委託"), HISTORY("歷史委託"), TAPE("最新成交") }
+
+          data class Tape(val t: Long, val price: Double, val up: Boolean)
 
           enum class TF(val label: String, val intraday: Boolean) {
               M1("1分", true), M5("5分", true), M15("15分", true), M30("30分", true),
@@ -1154,10 +1199,10 @@ jobs:
               }
 
               /** Throws IllegalStateException with a user-facing message when the order is rejected. */
-              fun place(sym: String, buy: Boolean, qty: Int, limit: Double?, tp: Double?, sl: Double?, last: Double): String {
+              fun place(sym: String, buy: Boolean, qty: Int, limit: Double?, tp: Double?, sl: Double?, last: Double, stop: Double? = null): String {
                   if (!ready) throw IllegalStateException("帳戶資料載入中，請稍候")
                   if (qty <= 0) throw IllegalStateException("數量必須大於 0")
-                  val ref = limit ?: last
+                  val ref = stop ?: limit ?: last
                   if (buy) {
                       if (ref * qty > cash + 1e-6) throw IllegalStateException("可用資金不足")
                   } else {
@@ -1166,18 +1211,23 @@ jobs:
                       if (have - reserved + 1e-6 < qty) throw IllegalStateException("可賣股數不足（含掛單）")
                   }
                   val id = nextId++
-                  val o = PO(id, sym, buy, qty, if (limit == null) "MARKET" else "LIMIT", limit ?: 0.0, "WORKING", now())
+                  val type = if (stop != null) "STOP" else if (limit == null) "MARKET" else "LIMIT"
+                  val o = PO(id, sym, buy, qty, type, stop ?: limit ?: 0.0, "WORKING", now())
                   orders += o
                   if (buy) {
                       if (tp != null) orders += PO(nextId++, sym, false, qty, "LIMIT", tp, "PENDING", now(), group = id, parent = id)
                       if (sl != null) orders += PO(nextId++, sym, false, qty, "STOP", sl, "PENDING", now(), group = id, parent = id)
                   }
-                  val marketable = limit == null || (buy && limit >= last) || (!buy && limit <= last)
+                  val marketable = if (stop != null) {
+                      (buy && last >= stop) || (!buy && last <= stop)
+                  } else {
+                      limit == null || (buy && limit >= last) || (!buy && limit <= last)
+                  }
                   val msg = if (marketable) {
-                      val px = if (limit == null) last else if (buy) minOf(limit, last) else maxOf(limit, last)
+                      val px = if (stop != null || limit == null) last else if (buy) minOf(limit, last) else maxOf(limit, last)
                       if (fill(o, px)) "已成交 $sym × $qty @ ${fmtPrice(px)}" else "委託被拒絕"
                   } else {
-                      "限價單已掛出 #$id"
+                      (if (stop != null) "停損單已掛出 #" else "限價單已掛出 #") + id
                   }
                   save()
                   return msg
@@ -1612,14 +1662,16 @@ jobs:
 
               fun build(
                   symbol: String, buy: Boolean, qty: Int, limit: Double?, extended: Boolean, tp: Double?, sl: Double?,
+                  stop: Double? = null,
               ): String {
                   val o = JSONObject()
-                      .put("orderType", if (limit != null) "LIMIT" else "MARKET")
+                      .put("orderType", if (stop != null) "STOP" else if (limit != null) "LIMIT" else "MARKET")
                       .put("session", if (limit != null && extended) "SEAMLESS" else "NORMAL")
                       .put("duration", "DAY")
                       .put("orderStrategyType", "SINGLE")
                       .put("orderLegCollection", JSONArray().put(leg(if (buy) "BUY" else "SELL", symbol, qty)))
-                  if (limit != null) o.put("price", px(limit))
+                  if (limit != null && stop == null) o.put("price", px(limit))
+                  if (stop != null) o.put("stopPrice", px(stop))
                   if (buy && (tp != null || sl != null)) {
                       o.put("orderStrategyType", "TRIGGER")
                       val exits = JSONArray()
@@ -1724,6 +1776,12 @@ jobs:
               var chartOn: Boolean
                   get() = sp.getBoolean("chartOn", false)
                   set(v) { sp.edit().putBoolean("chartOn", v).apply() }
+              var chartLine: Boolean
+                  get() = sp.getBoolean("chartLine", false)
+                  set(v) { sp.edit().putBoolean("chartLine", v).apply() }
+              var confirmOrders: Boolean
+                  get() = sp.getBoolean("confirmOrders", true)
+                  set(v) { sp.edit().putBoolean("confirmOrders", v).apply() }
               var crash: String
                   get() = sp.getString("crash", "") ?: ""
                   set(v) { sp.edit().putString("crash", v).commit() }
@@ -2147,6 +2205,36 @@ jobs:
                   ok.mapNotNull { (s, q) -> if (q != null) s to q else null }.toMap()
               }
 
+              /** Search by ticker or company name (US-listed stocks and ETFs). Returns symbol to name. */
+              suspend fun search(q: String): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+                  try {
+                      val url = "https://query2.finance.yahoo.com/v1/finance/search".toHttpUrl().newBuilder()
+                          .addQueryParameter("q", q)
+                          .addQueryParameter("quotesCount", "8")
+                          .addQueryParameter("newsCount", "0")
+                          .build()
+                      val req = Request.Builder().url(url).header("User-Agent", UA).header("Accept", "application/json").build()
+                      http.newCall(req).execute().use { r ->
+                          if (!r.isSuccessful) return@withContext emptyList<Pair<String, String>>()
+                          val arr = JSONObject(r.body?.string().orEmpty()).optJSONArray("quotes")
+                              ?: return@withContext emptyList<Pair<String, String>>()
+                          val out = ArrayList<Pair<String, String>>()
+                          for (i in 0 until arr.length()) {
+                              val o = arr.getJSONObject(i)
+                              val type = o.optString("quoteType")
+                              val sym = o.optString("symbol")
+                              if (sym.isEmpty() || sym.contains('.') || (type != "EQUITY" && type != "ETF")) continue
+                              out += sym to o.optString("shortname").ifEmpty { o.optString("longname") }
+                          }
+                          out
+                      }
+                  } catch (e: CancellationException) {
+                      throw e
+                  } catch (e: Exception) {
+                      emptyList()
+                  }
+              }
+
               suspend fun history(sym: String, tf: TF): List<Candle> {
                   val (range, interval) = when (tf) {
                       TF.M1 -> "5d" to "1m"
@@ -2311,7 +2399,13 @@ jobs:
           cat > 'app/src/main/java/app/schwabtrader/ui/AssetsScreen.kt' <<'__EOF__'
           package app.schwabtrader.ui
 
+          import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.fillMaxHeight
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.Color
           import androidx.compose.foundation.layout.Arrangement
           import androidx.compose.foundation.layout.Column
           import androidx.compose.foundation.layout.Row
@@ -2340,6 +2434,7 @@ jobs:
           import app.schwabtrader.fmtPrice
           import app.schwabtrader.fmtQty
           import app.schwabtrader.fmtSigned
+          import java.util.Locale
 
           @Composable
           fun AssetsScreen(vm: AppVM) {
@@ -2361,6 +2456,31 @@ jobs:
                           Column(Modifier.weight(1f)) { Text("可用資金", color = C.sub, fontSize = 12.sp); Text(if (b != null) fmtMoney(b.available) else "--") }
                           Column(Modifier.weight(1f)) { Text("今日損益", color = C.sub, fontSize = 12.sp); Text(fmtSigned(dayTotal), color = pnlColor(dayTotal, ud)) }
                           Column(Modifier.weight(1f)) { Text("未實現損益", color = C.sub, fontSize = 12.sp); Text(fmtSigned(plTotal), color = pnlColor(plTotal, ud)) }
+                      }
+                  }
+                  if (b != null && b.liquidation > 0 && vm.positions.isNotEmpty()) {
+                      val palette = listOf(Color(0xFF2EBD85), Color(0xFF3B82F6), Color(0xFFF0B90B), Color(0xFFB36AE2), Color(0xFFFF8D1E), Color(0xFF00BCD4))
+                      val parts = ArrayList<Pair<String, Double>>()
+                      for (p in vm.positions.take(5)) parts += p.symbol to Math.abs(p.value)
+                      val rest = vm.positions.drop(5).sumOf { Math.abs(it.value) }
+                      if (rest > 0) parts += "其他" to rest
+                      if (b.cash > 0) parts += "現金" to b.cash
+                      val sum = parts.sumOf { it.second }
+                      CardBox(Modifier.fillMaxWidth()) {
+                          Text("資產配置", fontWeight = FontWeight.Medium)
+                          Row(Modifier.fillMaxWidth().padding(vertical = 10.dp).height(10.dp).clip(RoundedCornerShape(5.dp))) {
+                              for ((i, part) in parts.withIndex()) {
+                                  val w = (part.second / sum).toFloat()
+                                  if (w > 0.001f) Box(Modifier.weight(w).fillMaxHeight().background(palette[i % palette.size]))
+                              }
+                          }
+                          for ((i, part) in parts.withIndex()) {
+                              Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                  Text("● ", color = palette[i % palette.size], fontSize = 12.sp)
+                                  Text(part.first, modifier = Modifier.weight(1f), fontSize = 13.sp)
+                                  Text(String.format(Locale.US, "%.1f%%", part.second / sum * 100.0), color = C.sub, fontSize = 13.sp)
+                              }
+                          }
                       }
                   }
                   Text("持倉", fontSize = 16.sp, fontWeight = FontWeight.Bold)
@@ -2409,6 +2529,7 @@ jobs:
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.graphics.Path
           import androidx.compose.ui.graphics.PathEffect
+          import androidx.compose.ui.graphics.drawscope.Stroke
           import androidx.compose.ui.graphics.drawscope.clipRect
           import androidx.compose.ui.input.pointer.pointerInput
           import androidx.compose.ui.text.TextStyle
@@ -2454,7 +2575,7 @@ jobs:
            * Indicator keys: vol, ma, vegas_ema, vegas_sig.
            */
           @Composable
-          fun CandleChart(candles: List<Candle>, last: Double, tf: TF, indicators: Set<String>, modifier: Modifier = Modifier) {
+          fun CandleChart(candles: List<Candle>, last: Double, tf: TF, indicators: Set<String>, line: Boolean, modifier: Modifier = Modifier) {
               val ud = LocalUpDown.current
               var visible by remember { mutableFloatStateOf(70f) }
               var back by remember { mutableFloatStateOf(0f) }
@@ -2567,10 +2688,36 @@ jobs:
                           val vh = (k.v / vmax * volH).toFloat()
                           drawRect(color.copy(alpha = 0.40f), Offset(cx - cw * 0.35f, plotH - vh), Size(cw * 0.7f, vh))
                       }
-                      drawLine(color, Offset(cx, y(k.h)), Offset(cx, y(k.lo)), 1.2f)
-                      val top = y(max(k.o, k.c))
-                      val h = max(1f, y(min(k.o, k.c)) - top)
-                      drawRoundRect(color, Offset(cx - cw * 0.35f, top), Size(cw * 0.7f, h), CornerRadius(1f, 1f))
+                      if (!line) {
+                          drawLine(color, Offset(cx, y(k.h)), Offset(cx, y(k.lo)), 1.2f)
+                          val top = y(max(k.o, k.c))
+                          val h = max(1f, y(min(k.o, k.c)) - top)
+                          drawRoundRect(color, Offset(cx - cw * 0.35f, top), Size(cw * 0.7f, h), CornerRadius(1f, 1f))
+                      }
+                  }
+                  // line / area mode (like a time-sharing chart)
+                  if (line && n > 1) {
+                      val path = Path()
+                      val area = Path()
+                      var lastX = 0f
+                      for (i in 0 until n) {
+                          val x = i * cw + cw / 2
+                          val yy = y(cd(start + i).c)
+                          if (i == 0) {
+                              path.moveTo(x, yy)
+                              area.moveTo(x, priceH)
+                              area.lineTo(x, yy)
+                          } else {
+                              path.lineTo(x, yy)
+                              area.lineTo(x, yy)
+                          }
+                          lastX = x
+                      }
+                      area.lineTo(lastX, priceH)
+                      area.close()
+                      val lineColor = if (cd(end - 1).c >= cd(start).c) ud.first else ud.second
+                      drawPath(area, lineColor.copy(alpha = 0.12f))
+                      drawPath(path, lineColor, style = Stroke(width = 2.2f))
                   }
 
                   fun maAt(g: Int, p: Int): Double? {
@@ -2871,7 +3018,7 @@ jobs:
                   Spacer(Modifier.height(24.dp))
               }
 
-              if (add) SymbolDialog("新增最愛", emptyList(), onDismiss = { add = false }) { vm.addWatch(it); add = false }
+              if (add) SymbolDialog("新增最愛", emptyList(), onDismiss = { add = false }, search = { vm.search(it) }) { vm.addWatch(it); add = false }
               remove?.let { s ->
                   AlertDialog(
                       onDismissRequest = { remove = null }, containerColor = C.card,
@@ -3012,6 +3159,16 @@ jobs:
                       }
                   }
 
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Column(Modifier.weight(1f)) {
+                              Text("下單二次確認", fontWeight = FontWeight.Medium)
+                              Text("關閉後內建帳戶按下買賣就直接成交；嘉信真實帳戶一律確認。", color = C.sub, fontSize = 12.sp)
+                          }
+                          Switch(vm.confirmOrders, { vm.updateConfirmOrders(it) }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
+                      }
+                  }
+
                   if (Diag.last.isNotEmpty()) CardBox(Modifier.fillMaxWidth()) {
                       Text("診斷（最近一次錯誤）", fontWeight = FontWeight.Medium)
                       Text(Diag.last, color = C.sub, fontSize = 10.sp, modifier = Modifier.padding(vertical = 6.dp))
@@ -3095,9 +3252,11 @@ jobs:
           import androidx.compose.foundation.horizontalScroll
           import androidx.compose.foundation.layout.Box
           import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.fillMaxWidth
           import androidx.compose.foundation.rememberScrollState
           import androidx.compose.material3.AlertDialog
           import androidx.compose.material3.TextButton
+          import androidx.compose.runtime.LaunchedEffect
           import androidx.compose.runtime.getValue
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.runtime.remember
@@ -3121,6 +3280,8 @@ jobs:
           import androidx.compose.ui.text.input.KeyboardType
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.delay
 
           object C {
               val bg = Color(0xFF0B0B0F)
@@ -3213,8 +3374,30 @@ jobs:
 
           /** Symbol picker: type a code (AAPL, 2330) or tap one of the quick picks. */
           @Composable
-          fun SymbolDialog(title: String, quick: List<String>, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+          fun SymbolDialog(
+              title: String,
+              quick: List<String>,
+              onDismiss: () -> Unit,
+              search: (suspend (String) -> List<Pair<String, String>>)? = null,
+              onPick: (String) -> Unit,
+          ) {
               var s by remember { mutableStateOf("") }
+              var results by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+              LaunchedEffect(s) {
+                  val text = s.trim()
+                  if (search != null && text.length >= 2) {
+                      delay(350)
+                      results = try {
+                          search(text)
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Exception) {
+                          emptyList()
+                      }
+                  } else {
+                      results = emptyList()
+                  }
+              }
               AlertDialog(
                   onDismissRequest = onDismiss,
                   containerColor = C.card,
@@ -3223,8 +3406,14 @@ jobs:
                       Column {
                           OutlinedTextField(
                               value = s, onValueChange = { s = it.uppercase() }, singleLine = true,
-                              placeholder = { Text("例如 AAPL、NVDA、SPY") },
+                              placeholder = { Text("代號或公司名，例如 AAPL、apple") },
                           )
+                          for ((sym, name) in results.take(6)) {
+                              Row(Modifier.fillMaxWidth().clickable { onPick(sym) }.padding(vertical = 8.dp)) {
+                                  Text(sym, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, modifier = Modifier.padding(end = 10.dp))
+                                  Text(name, color = C.sub, fontSize = 12.sp, maxLines = 1)
+                              }
+                          }
                           if (quick.isNotEmpty()) {
                               Row(Modifier.padding(top = 10.dp).horizontalScroll(rememberScrollState())) {
                                   for (q in quick) Pill(q, false) { onPick(q) }
@@ -3279,6 +3468,8 @@ jobs:
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
           import androidx.compose.ui.draw.drawBehind
+          import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+          import androidx.compose.ui.platform.LocalHapticFeedback
           import androidx.compose.ui.geometry.Offset
           import androidx.compose.ui.geometry.Size
           import androidx.compose.ui.graphics.Color
@@ -3300,6 +3491,9 @@ jobs:
           import app.schwabtrader.fmtVol
           import app.schwabtrader.statusZh
           import kotlinx.coroutines.delay
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
           import kotlin.math.floor
           import kotlin.math.max
 
@@ -3394,6 +3588,7 @@ jobs:
                   if (vm.chartOn) {
                       Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp)) {
                           for (t in TF.entries) Pill(t.label, vm.tf == t) { vm.changeTf(t) }
+                          Pill(if (vm.chartLine) "蠟燭" else "折線", false) { vm.useLineChart(!vm.chartLine) }
                           Pill("指標 ▾", false) { showIndicators = true }
                       }
                       if (vm.candles.isEmpty() && vm.chartError != null) {
@@ -3402,7 +3597,7 @@ jobs:
                               TextButton(onClick = { vm.retryChart() }) { Text("重試") }
                           }
                       } else {
-                          CandleChart(vm.candles, q?.last ?: 0.0, vm.tf, vm.indicators, Modifier.fillMaxWidth().height(320.dp).padding(horizontal = 8.dp))
+                          CandleChart(vm.candles, q?.last ?: 0.0, vm.tf, vm.indicators, vm.chartLine, Modifier.fillMaxWidth().height(320.dp).padding(horizontal = 8.dp))
                       }
                   }
 
@@ -3415,7 +3610,7 @@ jobs:
               }
 
               if (showIndicators) IndicatorDialog(vm) { showIndicators = false }
-              if (showSymbol) SymbolDialog("切換代號", vm.watchlist.toList(), onDismiss = { showSymbol = false }) { vm.changeSymbol(it); showSymbol = false }
+              if (showSymbol) SymbolDialog("切換代號", vm.watchlist.toList(), onDismiss = { showSymbol = false }, search = { vm.search(it) }) { vm.changeSymbol(it); showSymbol = false }
           }
 
           @Composable
@@ -3440,6 +3635,8 @@ jobs:
 
               var buy by remember { mutableStateOf(true) }
               var limitMode by remember { mutableStateOf(false) }
+              var stopMode by remember { mutableStateOf(false) }
+              val haptic = LocalHapticFeedback.current
               var priceText by remember(vm.symbol) { mutableStateOf("") }
               var qtyText by remember(vm.symbol) { mutableStateOf("") }
               var pct by remember(vm.symbol) { mutableFloatStateOf(0f) }
@@ -3451,7 +3648,7 @@ jobs:
               var confirm by remember { mutableStateOf(false) }
 
               val limit = priceText.toDoubleOrNull()?.takeIf { it > 0 }
-              val ref = if (limitMode) (limit ?: last) else last
+              val ref = if (limitMode || stopMode) (limit ?: last) else last
               val qty = qtyText.toIntOrNull() ?: 0
               val held = vm.positions.firstOrNull { it.symbol == vm.symbol }?.qty ?: 0.0
               val avail = vm.balances?.available ?: 0.0
@@ -3461,9 +3658,12 @@ jobs:
               val blocked = vm.useSchwab && !vm.tradingEnabled
 
               LaunchedEffect(vm.pickedPrice) {
-                  vm.pickedPrice?.let { limitMode = true; priceText = fmtPrice(it); vm.pickedPrice = null }
+                  vm.pickedPrice?.let { limitMode = true; stopMode = false; priceText = fmtPrice(it); vm.pickedPrice = null }
               }
-              LaunchedEffect(vm.orderSeq) { qtyText = "" }
+              LaunchedEffect(vm.orderSeq) {
+                  qtyText = ""
+                  if (vm.orderSeq > 0) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+              }
 
               fun qtyFor(p: Double): Int = if (ref <= 0) 0 else if (buy) floor(p * avail / ref).toInt() else floor(p * held).toInt()
 
@@ -3475,10 +3675,11 @@ jobs:
                           color = if (!buy) ud.second else C.sub, fontSize = 15.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
                   }
                   Row {
-                      Pill("市價", !limitMode) { limitMode = false; ext = false }
-                      Pill("限價", limitMode) { limitMode = true }
+                      Pill("市價", !limitMode && !stopMode) { limitMode = false; stopMode = false; ext = false }
+                      Pill("限價", limitMode) { limitMode = true; stopMode = false }
+                      Pill("停損", stopMode) { stopMode = true; limitMode = false; ext = false }
                   }
-                  if (limitMode) NumField(priceText, { priceText = it }, "限價", Modifier.fillMaxWidth())
+                  if (limitMode || stopMode) NumField(priceText, { priceText = it }, if (stopMode) "停損觸發價（觸發後市價成交）" else "限價", Modifier.fillMaxWidth())
                   else Column(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(12.dp)) {
                       Text("市價（以最新價成交）", color = C.sub, fontSize = 11.sp)
                       Text("≈ " + (if (last > 0) fmtPrice(last) else "--"), fontSize = 18.sp, fontWeight = FontWeight.Medium)
@@ -3524,7 +3725,7 @@ jobs:
                   if (vm.useSchwab) {
                       Row(verticalAlignment = Alignment.CenterVertically) {
                           Text("盤前盤後（限價）", color = C.sub, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                          Switch(ext, { ext = it; if (it) limitMode = true }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
+                          Switch(ext, { ext = it; if (it) { limitMode = true; stopMode = false } }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
                       }
                   }
                   if (buy) {
@@ -3538,15 +3739,18 @@ jobs:
                       }
                   }
 
-                  val canSubmit = !blocked && qty > 0 && (!limitMode || limit != null) && !vm.busy
+                  val canSubmit = !blocked && qty > 0 && (!(limitMode || stopMode) || limit != null) && !vm.busy
                   Button(
                       onClick = {
                           when {
                               ext && !limitMode -> vm.message = "盤前盤後僅支援限價單"
+                              stopMode && buy && (limit ?: 0.0) <= last -> vm.message = "買進停損的觸發價必須高於現價"
+                              stopMode && !buy && (limit ?: 0.0) >= last -> vm.message = "賣出停損的觸發價必須低於現價"
                               tpOn && buy && tp == null && sl == null -> vm.message = "請輸入止盈或止損價"
                               tp != null && tp <= ref -> vm.message = "止盈價必須高於現價"
                               sl != null && sl >= ref -> vm.message = "止損價必須低於現價"
-                              else -> confirm = true
+                              vm.useSchwab || vm.confirmOrders -> confirm = true
+                              else -> vm.submitOrder(buy, qty, if (limitMode) limit else null, ext, tp, sl, if (stopMode) limit else null)
                           }
                       },
                       enabled = canSubmit,
@@ -3567,7 +3771,7 @@ jobs:
               if (confirm) {
                   val summary = buildString {
                       append(if (buy) "買入 " else "賣出 ").append(vm.symbol).append(" × ").append(qty).append(" 股\n")
-                      append(if (limitMode) "限價 " + fmtPrice(limit ?: 0.0) else "市價（約 " + fmtPrice(ref) + "）")
+                      append(if (stopMode) "停損觸發價 " + fmtPrice(limit ?: 0.0) + "（觸發後市價成交）" else if (limitMode) "限價 " + fmtPrice(limit ?: 0.0) else "市價（約 " + fmtPrice(ref) + "）")
                       if (ext) append("，含盤前盤後")
                       append("\n預估金額 ").append(fmtMoney(qty * ref)).append(" USD")
                       if (tp != null) append("\n止盈 ").append(fmtPrice(tp))
@@ -3582,7 +3786,7 @@ jobs:
                       confirmButton = {
                           TextButton(onClick = {
                               confirm = false
-                              vm.submitOrder(buy, qty, if (limitMode) limit else null, ext, tp, sl)
+                              vm.submitOrder(buy, qty, if (limitMode) limit else null, ext, tp, sl, if (stopMode) limit else null)
                           }) { Text("確認下單", color = sideColor, fontWeight = FontWeight.Bold) }
                       },
                       dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } },
@@ -3644,6 +3848,8 @@ jobs:
               val ud = LocalUpDown.current
               var cancelId by remember { mutableStateOf<Long?>(null) }
               var selPos by remember { mutableStateOf<Position?>(null) }
+              var cancelAll by remember { mutableStateOf(false) }
+              val tapeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
               Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
                   Row(Modifier.padding(horizontal = 8.dp)) {
                       for (t in TradeBottom.entries) Pill(t.label, vm.bottomTab == t) { vm.bottomTab = t }
@@ -3660,15 +3866,31 @@ jobs:
                                       }
                                       Column(horizontalAlignment = Alignment.End) {
                                           Text(fmtMoney(p.value), fontSize = 13.sp)
-                                          Text(fmtSigned(p.pl), color = pnlColor(p.pl, ud), fontSize = 12.sp)
+                                          Text(
+                                              fmtSigned(p.pl) + "（" + fmtPct(if (p.avg * p.qty > 0) p.pl / (p.avg * p.qty) * 100.0 else 0.0) + "）",
+                                              color = pnlColor(p.pl, ud), fontSize = 12.sp,
+                                          )
                                           Text("點選可賣出", color = C.sub, fontSize = 10.sp)
                                       }
+                                  }
+                              }
+                          }
+                          TradeBottom.TAPE -> {
+                              if (vm.tape.isEmpty()) Text("等待成交資料…（價格變動時會出現在這裡）", color = C.sub, fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp))
+                              for (e in vm.tape.take(30)) {
+                                  Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                      Text(tapeFmt.format(Date(e.t)), color = C.sub, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                      Text(fmtPrice(e.price), color = if (e.up) ud.first else ud.second, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                      Text(if (e.up) " ▲" else " ▼", color = if (e.up) ud.first else ud.second, fontSize = 11.sp)
                                   }
                               }
                           }
                           TradeBottom.OPEN, TradeBottom.HISTORY -> {
                               val open = vm.bottomTab == TradeBottom.OPEN
                               val list = vm.orders.filter { it.cancelable == open }.take(40)
+                              if (open && list.isNotEmpty()) {
+                                  Text("全部撤單", color = ud.second, fontSize = 13.sp, modifier = Modifier.clickable { cancelAll = true }.padding(vertical = 6.dp))
+                              }
                               if (list.isEmpty()) Text(if (open) "沒有未成交委託" else "沒有歷史委託", color = C.sub, fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp))
                               for (o in list) {
                                   val isBuy = o.instruction.startsWith("BUY")
@@ -3693,6 +3915,15 @@ jobs:
                   }
               }
               selPos?.let { p -> PositionDialog(vm, p) { selPos = null } }
+              if (cancelAll) {
+                  AlertDialog(
+                      onDismissRequest = { cancelAll = false },
+                      containerColor = C.card,
+                      title = { Text(if (vm.useSchwab) "撤銷【真實帳戶】所有未成交委託？" else "撤銷所有未成交委託？") },
+                      confirmButton = { TextButton(onClick = { vm.cancelAllOpen(); cancelAll = false }) { Text("全部撤單") } },
+                      dismissButton = { TextButton(onClick = { cancelAll = false }) { Text("返回") } },
+                  )
+              }
               cancelId?.let { id ->
                   AlertDialog(
                       onDismissRequest = { cancelId = null },
