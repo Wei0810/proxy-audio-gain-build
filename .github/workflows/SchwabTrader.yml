@@ -1,5 +1,5 @@
-name: SchwabTrader V9.2.0 Verified APK
-run-name: V9.2.0 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
+name: SchwabTrader V9.2.1 Verified APK
+run-name: V9.2.1 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
 on:
   workflow_dispatch:
 permissions:
@@ -13,7 +13,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "BUILD_VERSION=9.2.0 VERSION_CODE=17 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "BUILD_VERSION=9.2.1 VERSION_CODE=18 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
           rm -rf SchwabTrader
           mkdir -p SchwabTrader && cd SchwabTrader
           mkdir -p "$(dirname 'app/build.gradle.kts')"
@@ -32,8 +32,8 @@ jobs:
                   applicationId = "app.schwabtrader"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 17
-                  versionName = "9.2.0"
+                  versionCode = 18
+                  versionName = "9.2.1"
                   resourceConfigurations += listOf("zh-rTW", "en")
               }
           
@@ -1351,7 +1351,7 @@ jobs:
                           Tab.ASSETS -> screenState.SaveableStateProvider("assets") { AssetsScreen(vm) }
                       }
                   }
-                  if (!vm.isDetail) Text("V9.2.0 · Build 17", color = C.sub, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
+                  if (!vm.isDetail) Text("V9.2.1 · Build 18", color = C.sub, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
                   if (!vm.isDetail) NavigationBar(containerColor = C.card) {
                       for (t in Tab.entries) NavigationBarItem(
                           selected = vm.tab == t,
@@ -4109,7 +4109,7 @@ jobs:
                       }
                   }) {
                       Text(tr("版本", "Version"), color = C.sub, fontSize = 12.sp)
-                      Text("9.2.0 · Build 17", fontWeight = FontWeight.Medium)
+                      Text("9.2.1 · Build 18", fontWeight = FontWeight.Medium)
                   }
               }
               if (prompt) AlertDialog(onDismissRequest = { prompt = false; pin = "" }, containerColor = C.card,
@@ -4316,6 +4316,7 @@ jobs:
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.foundation.text.KeyboardOptions
           import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.LinearProgressIndicator
           import androidx.compose.material3.OutlinedTextField
           import androidx.compose.material3.OutlinedTextFieldDefaults
           import androidx.compose.material3.Text
@@ -5260,7 +5261,7 @@ jobs:
           cat > 'app/src/main/res/values/strings.xml' <<'__EOF__'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="app_name">Schwab Trader 9.2.0</string>
+              <string name="app_name">Schwab Trader 9.2.1</string>
           </resources>
           __EOF__
           mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
@@ -6344,11 +6345,11 @@ jobs:
           grep -F 'suspend fun companyProfile' app/src/main/java/app/schwabtrader/YahooApi.kt
           grep -F 'fun OverviewGrid' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
           grep -F 'fun FundamentalsGrid' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
-          grep -F 'versionName = "9.2.0"' app/build.gradle.kts
-          grep -F 'versionCode = 17' app/build.gradle.kts
+          grep -F 'versionName = "9.2.1"' app/build.gradle.kts
+          grep -F 'versionCode = 18' app/build.gradle.kts
           grep -F 'HOT("熱門")' app/src/main/java/app/schwabtrader/Models.kt
           grep -F 'H4("4H", true)' app/src/main/java/app/schwabtrader/Models.kt
-          grep -F 'V9.2.0 · Build 17' app/src/main/java/app/schwabtrader/MainActivity.kt
+          grep -F 'V9.2.1 · Build 18' app/src/main/java/app/schwabtrader/MainActivity.kt
           grep -F 'fun unlockAdvanced' app/src/main/java/app/schwabtrader/AppVM.kt
           grep -F 'ModalBottomSheet' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
           grep -F 'private fun AdvancedSettingsScreen' app/src/main/java/app/schwabtrader/ui/SettingsScreen.kt
@@ -6402,19 +6403,19 @@ jobs:
           test -x "$tools/aapt2"
           "$tools/aapt2" dump badging "$apk" > apk-badging.txt
           head -n 5 apk-badging.txt
-          grep -F "package: name='app.schwabtrader' versionCode='17' versionName='9.2.0'" apk-badging.txt
-          grep -F "application-label:'Schwab Trader 9.2.0'" apk-badging.txt
+          grep -F "package: name='app.schwabtrader' versionCode='18' versionName='9.2.1'" apk-badging.txt
+          grep -F "application-label:'Schwab Trader 9.2.1'" apk-badging.txt
           "$tools/apksigner" verify --print-certs "$apk" > apk-signature.txt
           mkdir -p verified-release
-          name="SchwabTrader-v9.2.0-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
+          name="SchwabTrader-v9.2.1-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
           cp "$apk" "verified-release/$name"
           cp apk-badging.txt apk-signature.txt verified-release/
           (
             cd verified-release
             sha256sum "$name" > SHA256SUMS.txt
             {
-              echo "versionName=9.2.0"
-              echo "versionCode=17"
+              echo "versionName=9.2.1"
+              echo "versionCode=18"
               echo "applicationId=app.schwabtrader"
               echo "ref=$GITHUB_REF"
               echo "commit=$GITHUB_SHA"
@@ -6424,7 +6425,7 @@ jobs:
             } > BUILD-INFO.txt
           )
           {
-            echo '## Verified SchwabTrader V9.2.0'
+            echo '## Verified SchwabTrader V9.2.1'
             echo "- APK: $name"
             echo "- Branch/ref: $GITHUB_REF"
             echo "- Commit: $GITHUB_SHA"
@@ -6435,7 +6436,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: SchwabTrader-v9.2.0-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          name: SchwabTrader-v9.2.1-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: verified-release/
           if-no-files-found: error
           compression-level: 0
