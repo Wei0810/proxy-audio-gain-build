@@ -1,5 +1,5 @@
-name: SchwabTrader V5.0.1 Verified APK
-run-name: V5.0.1 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
+name: SchwabTrader V5.1.0 Verified APK
+run-name: V5.1.0 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
 on:
   workflow_dispatch:
 permissions:
@@ -13,7 +13,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "BUILD_VERSION=5.0.1 VERSION_CODE=9 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "BUILD_VERSION=5.1.0 VERSION_CODE=10 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
           rm -rf SchwabTrader
           mkdir -p SchwabTrader && cd SchwabTrader
           mkdir -p "$(dirname 'app/build.gradle.kts')"
@@ -32,8 +32,8 @@ jobs:
                   applicationId = "app.schwabtrader"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 9
-                  versionName = "5.0.1"
+                  versionCode = 10
+                  versionName = "5.1.0"
                   resourceConfigurations += listOf("zh-rTW", "en")
               }
 
@@ -179,7 +179,7 @@ jobs:
                   private set
               private var accountRefreshJob: Job? = null
               private var quoteRefreshJob: Job? = null
-              var authBlocked by mutableStateOf(store.useSchwab && store.refreshToken == null)
+              var authBlocked by mutableStateOf(false)
                   private set
 
               // ---- navigation / ui ----
@@ -205,7 +205,23 @@ jobs:
               var redUp by mutableStateOf(store.redUp)
               var tradingEnabled by mutableStateOf(false)
               var schwabLinked by mutableStateOf(store.refreshToken != null)
-              var useSchwab by mutableStateOf(store.useSchwab)
+              var useSchwab by mutableStateOf(false)
+                  private set
+              var advancedUnlocked by mutableStateOf(false)
+                  private set
+              var lightTheme by mutableStateOf(store.lightTheme)
+                  private set
+              var englishSettings by mutableStateOf(store.englishSettings)
+                  private set
+              fun updateLightTheme(v: Boolean) { lightTheme = v; store.lightTheme = v }
+              fun updateSettingsLanguage(v: Boolean) { englishSettings = v; store.englishSettings = v }
+              fun unlockAdvanced(pin: String): Boolean {
+                  val digest = java.security.MessageDigest.getInstance("SHA-256").digest(pin.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
+                  advancedUnlocked = digest == "14ba9271a005aed7e67146aba267ebc978aba1d81b3f199f658bab69150f15f5"
+                  return advancedUnlocked
+              }
+              fun lockAdvanced() { advancedUnlocked = false }
+              fun closeSettings() { lockAdvanced(); showSettings = false }
               var accounts by mutableStateOf<List<Acct>>(emptyList())
 
               // ---- market ----
@@ -295,8 +311,6 @@ jobs:
               var orders by mutableStateOf<List<OrderInfo>>(emptyList())
               private var holdQuotes by mutableStateOf<Map<String, Quote>>(emptyMap())
 
-              val accountLabel: String
-                  get() = if (useSchwab) "帳戶 2" else "帳戶 1"
 
               private var fg = false
               private var loopJob: Job? = null
@@ -313,6 +327,8 @@ jobs:
 
 
               init {
+                  store.useSchwab = false
+                  store.tradingEnabled = false
                   viewModelScope.launch { guarded(show = false) { refreshAll() } }
               }
 
@@ -320,7 +336,7 @@ jobs:
 
               fun setForeground(f: Boolean) {
                   fg = f
-                  if (f) { startLoop(); if (chartVisible) refreshCandles() } else { loopJob?.cancel(); watchJob?.cancel(); workingJob?.cancel(); alertJob?.cancel(); hotJob?.cancel(); hotAttemptAt = 0L; cancelChart(); quoteRefreshJob?.cancel(); quoteLoading = false; accountRefreshJob?.cancel(); updateTradingEnabled(false) }
+                  if (f) { startLoop(); if (chartVisible) refreshCandles() } else { lockAdvanced(); loopJob?.cancel(); watchJob?.cancel(); workingJob?.cancel(); alertJob?.cancel(); hotJob?.cancel(); hotAttemptAt = 0L; cancelChart(); quoteRefreshJob?.cancel(); quoteLoading = false; accountRefreshJob?.cancel(); updateTradingEnabled(false) }
                   updateStreaming()
               }
 
@@ -665,7 +681,7 @@ jobs:
                   accountRevision++
                   accounts = emptyList()
                   balances = null; positions = emptyList(); orders = emptyList(); accountUpdatedAt = 0L
-                  message = "嘉信授權已過期，真實交易已鎖定；請重新登入或手動選擇帳戶 1"
+                  message = "嘉信授權已過期，真實交易已鎖定；請重新登入或在進階設定切回本機交易"
                   null
               } catch (e: ApiError) {
                   if (show) message = e.message
@@ -891,7 +907,7 @@ jobs:
                       sendLiveOrder(hash, json)
                   } else {
                       try {
-                          if (!TradeChecks.fresh(q.marketTime)) { message = "行情過舊，暫停模擬成交"; return }
+                          if (!TradeChecks.fresh(q.marketTime)) { message = "行情過舊，暫停成交"; return }
                           message = paper.place(symbol, buy, qty, limit, tp, sl, q.last, stop)
                           orderSeq++
                           applyPaper()
@@ -995,7 +1011,7 @@ jobs:
                   message = "委託狀態不明，請先核對嘉信委託紀錄，再到設定解除鎖定"
               }
               fun clearOrderUncertain() { orderUncertain = false; store.orderUncertain = false }
-              fun updateTradingEnabled(v: Boolean) { tradingEnabled = v && schwabLinked && !authBlocked; store.tradingEnabled = tradingEnabled }
+              fun updateTradingEnabled(v: Boolean) { tradingEnabled = v && useSchwab && advancedUnlocked && schwabLinked && !authBlocked; store.tradingEnabled = tradingEnabled }
               fun updateChartHeight(v: Int) { chartHeight = v.coerceIn(240, 480); store.chartHeight = chartHeight }
               fun updateCompactTrade(v: Boolean) { compactTrade = v; store.compactTrade = v }
 
@@ -1007,12 +1023,12 @@ jobs:
                   paper.reset()
                   if (!useSchwab) { balances = null; positions = emptyList(); orders = emptyList() }
                   if (!useSchwab) requestAccountRefresh()
-                  message = "帳戶 1 已重設"
+                  message = "交易資料已重設"
               }
 
               fun switchAccount(v: Boolean) {
                   if (busy) return
-                  if (v && !schwabLinked) { message = "請先在設定登入嘉信"; return }
+                  if (v && (!schwabLinked || !advancedUnlocked)) { message = "請先在進階設定完成授權"; return }
                   accountRevision++
                   accountRefreshJob?.cancel()
                   accountRefreshJob = null
@@ -1057,8 +1073,7 @@ jobs:
                           showSchwabLogin = false
                           accounts = emptyList()
                           busy = false
-                          switchAccount(true)
-                          message = "嘉信授權成功，已切換為帳戶 2（真實下單預設關閉）"
+                          message = "嘉信授權成功；目前仍使用本機交易。"
                       } catch (e: Exception) {
                           showSchwabLogin = false
                           message = "授權失敗：${e.message}"
@@ -1208,6 +1223,13 @@ jobs:
 
           @Composable
           private fun AppRoot(vm: AppVM) {
+              val lightTheme = vm.lightTheme
+              val activity = androidx.compose.ui.platform.LocalContext.current as? ComponentActivity
+              androidx.compose.runtime.SideEffect {
+                  C.light = lightTheme
+                  val style = if (lightTheme) SystemBarStyle.light(AColor.TRANSPARENT, AColor.TRANSPARENT) else SystemBarStyle.dark(AColor.TRANSPARENT)
+                  activity?.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+              }
               val ud = if (vm.redUp) Pair(C.red, C.green) else Pair(C.green, C.red)
               AppTheme {
                   CompositionLocalProvider(LocalUpDown provides ud) {
@@ -1215,7 +1237,7 @@ jobs:
                       val lastMsg = remember { MsgGate() }
                       val screenState = rememberSaveableStateHolder()
                       BackHandler(enabled = !vm.showSchwabLogin && (vm.showSettings || vm.route.canBack)) {
-                          if (vm.showSettings) vm.showSettings = false else vm.goBack()
+                          if (vm.showSettings) vm.closeSettings() else vm.goBack()
                       }
                       LaunchedEffect(vm.message) {
                           val m = vm.message ?: return@LaunchedEffect
@@ -1254,7 +1276,7 @@ jobs:
                           Tab.ASSETS -> screenState.SaveableStateProvider("assets") { AssetsScreen(vm) }
                       }
                   }
-                  if (!vm.isDetail) Text("V5.0.1 · Build 9", color = C.sub, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
+                  if (!vm.isDetail) Text("V5.1.0 · Build 10", color = C.sub, fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
                   if (!vm.isDetail) NavigationBar(containerColor = C.card) {
                       for (t in Tab.entries) NavigationBarItem(
                           selected = vm.tab == t,
@@ -2093,6 +2115,12 @@ jobs:
               var tradingEnabled: Boolean
                   get() = sp.getBoolean("tradingEnabled", false)
                   set(v) { sp.edit().putBoolean("tradingEnabled", v).apply() }
+              var lightTheme: Boolean
+                  get() = sp.getBoolean("lightTheme", false)
+                  set(v) { sp.edit().putBoolean("lightTheme", v).apply() }
+              var englishSettings: Boolean
+                  get() = sp.getBoolean("englishSettings", false)
+                  set(v) { sp.edit().putBoolean("englishSettings", v).apply() }
               var redUp: Boolean
                   get() = sp.getBoolean("redUp", false)
                   set(v) { sp.edit().putBoolean("redUp", v).apply() }
@@ -2981,6 +3009,12 @@ jobs:
 
           @Composable
           fun AssetsScreen(vm: AppVM) {
+              var selectedPosition by remember(vm.accountRevision) { mutableStateOf<String?>(null) }
+              selectedPosition?.let { symbol ->
+                  val position = vm.positions.firstOrNull { it.symbol == symbol }
+                  if (position != null) PositionDialog(vm, position) { selectedPosition = null }
+                  else androidx.compose.runtime.LaunchedEffect(symbol) { selectedPosition = null }
+              }
               val ud = LocalUpDown.current
               val b = vm.balances
               val dayTotal = vm.positions.sumOf { it.dayPl }
@@ -3057,7 +3091,7 @@ jobs:
                   for (p in sorted) {
                       val cost = p.avg * p.qty
                       val pct = if (cost > 0) p.pl / cost * 100.0 else 0.0
-                      CardBox(Modifier.fillMaxWidth().clickable { vm.openDetail(p.symbol) }) {
+                      CardBox(Modifier.fillMaxWidth().clickable { selectedPosition = p.symbol }) {
                           Row(verticalAlignment = Alignment.CenterVertically) {
                               Column(Modifier.weight(1f)) {
                                   Text(p.symbol, fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -3730,13 +3764,66 @@ jobs:
 
           @Composable
           fun SettingsScreen(vm: AppVM) {
-              BackHandler { vm.showSettings = false }
+              var prompt by remember { mutableStateOf(false) }
+              var pin by remember { mutableStateOf("") }
+              var error by remember { mutableStateOf(false) }
+              val en = vm.englishSettings
+              fun tr(zh: String, english: String) = if (en) english else zh
+              BackHandler { if (vm.advancedUnlocked) vm.lockAdvanced() else vm.closeSettings() }
+              if (vm.advancedUnlocked) { AdvancedSettingsScreen(vm); return }
+              Column(Modifier.fillMaxSize().background(C.bg).statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text(tr("設定", "Settings"), fontSize = 25.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      TextButton(onClick = { vm.closeSettings() }) { Text(tr("完成", "Done")) }
+                  }
+                  Text(tr("一般偏好", "Preferences"), color = C.sub, fontSize = 12.sp)
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Text(tr("語言（一般設定頁）", "Language (preferences page)"), fontWeight = FontWeight.Medium)
+                      Row { Pill("繁體中文", !en) { vm.updateSettingsLanguage(false) }; Pill("English", en) { vm.updateSettingsLanguage(true) } }
+                  }
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Text(tr("外觀", "Appearance"), fontWeight = FontWeight.Medium)
+                      Row { Pill(tr("深色", "Dark"), !vm.lightTheme) { vm.updateLightTheme(false) }; Pill(tr("淺色", "Light"), vm.lightTheme) { vm.updateLightTheme(true) } }
+                  }
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text(tr("紅漲綠跌", "Red up / green down"), modifier = Modifier.weight(1f))
+                          Switch(vm.redUp, { vm.updateRedUp(it) })
+                      }
+                  }
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text(tr("下單確認", "Order confirmation"), modifier = Modifier.weight(1f))
+                          Switch(vm.confirmOrders, { vm.updateConfirmOrders(it) })
+                      }
+                  }
+                  Text(tr("關於", "About"), color = C.sub, fontSize = 12.sp)
+                  CardBox(Modifier.fillMaxWidth()) {
+                      Text(tr("版本", "Version"), color = C.sub, fontSize = 12.sp)
+                      Text("5.1.0 · Build 10", fontWeight = FontWeight.Medium)
+                      Text("Yahoo Finance · USD", color = C.sub, fontSize = 12.sp)
+                  }
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                      TextButton(onClick = { pin = ""; error = false; prompt = true }) { Text("···", color = C.sub, fontSize = 20.sp) }
+                  }
+              }
+              if (prompt) AlertDialog(onDismissRequest = { prompt = false; pin = "" }, containerColor = C.card,
+                  title = { Text(tr("驗證", "Verification")) },
+                  text = { OutlinedTextField(pin, { pin = it.filter(Char::isDigit).take(6); error = false }, label = { Text("PIN") }, singleLine = true, isError = error, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)) },
+                  confirmButton = { TextButton(enabled = pin.length == 6, onClick = { if (vm.unlockAdvanced(pin)) { prompt = false; pin = "" } else { error = true; pin = "" } }) { Text(tr("確認", "Continue")) } },
+                  dismissButton = { TextButton(onClick = { prompt = false; pin = "" }) { Text(tr("取消", "Cancel")) } })
+          }
+
+          @Composable
+          private fun AdvancedSettingsScreen(vm: AppVM) {
               var key by remember { mutableStateOf(vm.store.appKey) }
               var secret by remember { mutableStateOf(vm.store.appSecret) }
               var cb by remember { mutableStateOf(vm.store.callback) }
               var confirmLive by remember { mutableStateOf(false) }
               var periods by remember { mutableStateOf(false) }
               var clearUncertain by remember { mutableStateOf(false) }
+              var resetConfirm by remember { mutableStateOf(false) }
+              if (resetConfirm) AlertDialog(onDismissRequest = { resetConfirm = false }, title = { Text("重設交易資料？") }, text = { Text("這會清除本機模擬持倉、委託和交易紀錄，無法復原。") }, confirmButton = { TextButton(onClick = { vm.resetPaper(); resetConfirm = false }, enabled = !vm.busy) { Text("確認重設", color = C.red) } }, dismissButton = { TextButton(onClick = { resetConfirm = false }) { Text("取消") } })
               if (clearUncertain) AlertDialog(onDismissRequest = { clearUncertain = false }, title = { Text("已核對嘉信委託？") }, text = { Text("請先在嘉信官方 APP 確認上一筆委託是否存在及狀態；解除鎖定不會取消任何委託。") }, confirmButton = { TextButton(onClick = { vm.clearOrderUncertain(); clearUncertain = false }) { Text("已核對，解除鎖定") } }, dismissButton = { TextButton(onClick = { clearUncertain = false }) { Text("取消") } })
               if (periods) PeriodDialog(vm) { periods = false }
               val days = vm.refreshDaysLeft
@@ -3746,19 +3833,19 @@ jobs:
                   verticalArrangement = Arrangement.spacedBy(14.dp),
               ) {
                   Row(verticalAlignment = Alignment.CenterVertically) {
-                      Text("設定 · V5.0.1", fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                      TextButton(onClick = { vm.showSettings = false }) { Text("完成") }
+                      Text("進階設定", fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      TextButton(onClick = { vm.lockAdvanced() }) { Text("返回") }
                   }
 
                   CardBox(Modifier.fillMaxWidth()) {
                       Text("交易帳戶", fontWeight = FontWeight.Medium)
                       if (vm.orderUncertain) TextButton(onClick = { clearUncertain = true }, enabled = !vm.busy) { Text("委託待核對 · 解除鎖定", color = C.red) }
-                      AccountRow("帳戶 1（模擬交易）", !vm.useSchwab) { vm.switchAccount(false) }
-                      AccountRow("帳戶 2（嘉信真實交易）" + if (vm.schwabLinked) "" else "（尚未登入）", vm.useSchwab) { vm.switchAccount(true) }
+                      AccountRow("本機模擬交易", !vm.useSchwab) { vm.switchAccount(false) }
+                      AccountRow("嘉信真實交易" + if (vm.schwabLinked) "" else "（尚未登入）", vm.useSchwab) { vm.switchAccount(true) }
                       if (vm.accounts.size > 1) {
                           for (a in vm.accounts) AccountRow("　帳號 ****" + a.number.takeLast(4), a.hash == vm.accountHash) { vm.chooseAccount(a.hash) }
                       }
-                      if (vm.schwabLinked) {
+                      if (vm.schwabLinked && vm.useSchwab) {
                           Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                               Column(Modifier.weight(1f)) {
                                   Text("真實下單", fontWeight = FontWeight.Medium)
@@ -3838,10 +3925,10 @@ jobs:
                   CardBox(Modifier.fillMaxWidth()) {
                       Text("資料與模擬帳戶", fontWeight = FontWeight.Medium)
                       Text(
-                          "報價：Yahoo Finance 即時串流（公開、非官方來源，僅供參考）。五檔深度為依即時價格估算，非交易所 Level 2。",
+                          "報價：Yahoo Finance 即時串流（公開、非官方來源，僅供參考）。買賣價僅顯示來源提供的資料，不是 Level 2。",
                           color = C.sub, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp),
                       )
-                      OutlinedButton(onClick = { vm.resetPaper() }, Modifier.fillMaxWidth()) { Text("重設帳戶 1（模擬）") }
+                      OutlinedButton(onClick = { resetConfirm = true }, Modifier.fillMaxWidth()) { Text("重設模擬交易資料") }
                   }
               }
 
@@ -3945,16 +4032,20 @@ jobs:
           import kotlinx.coroutines.delay
 
           object C {
-              val bg = Color(0xFF0B0B0F)
-              val card = Color(0xFF16161B)
-              val card2 = Color(0xFF1E1E25)
-              val border = Color(0xFF2B2B34)
-              val text = Color(0xFFEDEDF0)
-              val sub = Color(0xFF8C8C98)
+              private val lightState = androidx.compose.runtime.mutableStateOf(false)
+              var light: Boolean
+                  get() = lightState.value
+                  set(v) { lightState.value = v }
+              val bg get() = if (light) Color(0xFFF5F6F8) else Color(0xFF0B0B0F)
+              val card get() = if (light) Color.White else Color(0xFF16161B)
+              val card2 get() = if (light) Color(0xFFE9ECF1) else Color(0xFF1E1E25)
+              val border get() = if (light) Color(0xFFD4D9E1) else Color(0xFF2B2B34)
+              val text get() = if (light) Color(0xFF17212D) else Color(0xFFEDEDF0)
+              val sub get() = if (light) Color(0xFF586474) else Color(0xFF8C8C98)
               val green = Color(0xFF2EBD85)
               val red = Color(0xFFF6465D)
-              val buyBg = Color(0xFF123B2C)
-              val sellBg = Color(0xFF45161F)
+              val buyBg get() = if (light) Color(0xFFD8F2E5) else Color(0xFF123B2C)
+              val sellBg get() = if (light) Color(0xFFFCE0E4) else Color(0xFF45161F)
           }
 
           /** first = up colour, second = down colour */
@@ -3969,7 +4060,7 @@ jobs:
           @Composable
           fun AppTheme(content: @Composable () -> Unit) {
               MaterialTheme(
-                  colorScheme = darkColorScheme(
+                  colorScheme = if (C.light) androidx.compose.material3.lightColorScheme(primary = C.green, onPrimary = Color.Black, background = C.bg, onBackground = C.text, surface = C.card, onSurface = C.text, surfaceVariant = C.card2, outline = C.border) else darkColorScheme(
                       primary = C.green, onPrimary = Color.Black,
                       background = C.bg, onBackground = C.text,
                       surface = C.card, onSurface = C.text,
@@ -4176,23 +4267,7 @@ jobs:
 
           @Composable
           fun AccountChip(vm: AppVM) {
-              var picking by remember { mutableStateOf(false) }
-              Text(
-                  vm.accountLabel + if (vm.useSchwab && vm.authBlocked) " · 鎖定 ▾" else " ▾",
-                  color = if (vm.useSchwab) Orange else C.text,
-                  fontSize = 12.sp,
-                  modifier = Modifier
-                      .clickable { picking = true }
-                      .background(if (vm.useSchwab) Color(0xFF3A2A00) else C.card2, RoundedCornerShape(12.dp))
-                      .padding(horizontal = 10.dp, vertical = 5.dp),
-              )
-              if (picking) AlertDialog(onDismissRequest = { picking = false }, title = { Text("切換帳戶") }, text = {
-                  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                      TextButton(onClick = { if (vm.useSchwab) vm.switchAccount(false); picking = false }, enabled = !vm.busy) { Text("帳戶 1 · 模擬" + if (!vm.useSchwab) " ✓" else "") }
-                      TextButton(onClick = { if (!vm.schwabLinked) vm.showSettings = true else if (!vm.useSchwab) vm.switchAccount(true); picking = false }, enabled = !vm.busy) { Text("帳戶 2 · 嘉信真實" + if (vm.useSchwab) " ✓" else if (!vm.schwabLinked) " · 尚未登入" else "") }
-                      Text("切換後真實下單會鎖定，原有委託不會取消。", color = C.sub, fontSize = 12.sp)
-                  }
-              }, confirmButton = { TextButton(onClick = { picking = false }) { Text("關閉") } })
+              if (vm.useSchwab) Text("真實交易" + if (vm.authBlocked || !vm.tradingEnabled) " · 鎖定" else "", color = Orange, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 6.dp))
           }
 
           @Composable
@@ -4568,12 +4643,12 @@ jobs:
                       append("\n預估金額 ").append(fmtMoney(qty * ref)).append(" USD")
                       if (tp != null) append("\n止盈 ").append(fmtPrice(tp))
                       if (sl != null) append("\n止損 ").append(fmtPrice(sl))
-                      append("\n帳戶：").append(vm.accountLabel).append(if (vm.useSchwab) "（真實交易）" else "（模擬交易）")
+                      if (vm.useSchwab) append("\n嘉信真實交易")
                   }
                   AlertDialog(
                       onDismissRequest = { confirm = false },
                       containerColor = C.card,
-                      title = { Text(if (vm.useSchwab) "確認送出【帳戶 2・真實】委託" else "確認送出【帳戶 1・模擬】委託", color = if (vm.useSchwab) Orange else C.text) },
+                      title = { Text(if (vm.useSchwab) "確認送出真實委託" else "確認委託", color = if (vm.useSchwab) Orange else C.text) },
                       text = { Text(summary) },
                       confirmButton = {
                           TextButton(onClick = {
@@ -4635,6 +4710,12 @@ jobs:
 
           @Composable
           private fun BottomSection(vm: AppVM) {
+              var selectedPosition by remember(vm.accountRevision) { mutableStateOf<String?>(null) }
+              selectedPosition?.let { symbol ->
+                  val position = vm.positions.firstOrNull { it.symbol == symbol }
+                  if (position != null) PositionDialog(vm, position) { selectedPosition = null }
+                  else androidx.compose.runtime.LaunchedEffect(symbol) { selectedPosition = null }
+              }
               val ud = LocalUpDown.current
               var cancelId by remember { mutableStateOf<Long?>(null) }
               var cancelAll by remember { mutableStateOf(false) }
@@ -4648,7 +4729,7 @@ jobs:
                           TradeBottom.POSITIONS -> {
                               if (vm.positions.isEmpty()) Text("沒有持倉", color = C.sub, fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp))
                               for (p in vm.positions) {
-                                  Row(Modifier.fillMaxWidth().clickable { vm.openDetail(p.symbol) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                  Row(Modifier.fillMaxWidth().clickable { selectedPosition = p.symbol }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                       Column(Modifier.weight(1f)) {
                                           Text(p.symbol, fontWeight = FontWeight.Bold)
                                           Text(fmtQty(p.qty) + " 股 ・ 成本 " + fmtPrice(p.avg), color = C.sub, fontSize = 11.sp)
@@ -4659,7 +4740,7 @@ jobs:
                                               fmtSigned(p.pl) + "（" + fmtPct(if (p.avg * p.qty > 0) p.pl / (p.avg * p.qty) * 100.0 else 0.0) + "）",
                                               color = pnlColor(p.pl, ud), fontSize = 12.sp,
                                           )
-                                          Text("查看股票詳情", color = C.sub, fontSize = 10.sp)
+                                          Text("持倉詳情 ›", color = C.sub, fontSize = 10.sp)
                                       }
                                   }
                               }
@@ -4756,57 +4837,76 @@ jobs:
           }
 
 
-          /** Tap a position: sell part or all of it at market with one tap, or jump to its chart. */
+          /** Position management, independent from stock navigation. */
+          @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
           @Composable
           fun PositionDialog(vm: AppVM, p: Position, onDismiss: () -> Unit) {
               val ud = LocalUpDown.current
-              val originalRevision = remember { vm.accountRevision }
-              var sellFraction by remember { mutableStateOf<Double?>(null) }
-              if (originalRevision != vm.accountRevision) { LaunchedEffect(Unit) { onDismiss() }; return }
-              if (sellFraction != null) {
-                  val fraction = sellFraction!!
-                  AlertDialog(onDismissRequest = { sellFraction = null }, containerColor = C.card,
-                      title = { Text(if (vm.useSchwab) "確認真實市價賣單" else "確認模擬賣單") },
-                      text = { Text(p.symbol + " × " + floor(p.qty * fraction).toInt() + " 股；成交價可能不同。\n" + (vm.accountLabel + if (vm.useSchwab) "（真實）" else "（模擬）")) },
-                      confirmButton = { TextButton(enabled = !vm.busy && (!vm.useSchwab || (vm.tradingEnabled && !vm.orderUncertain)), onClick = { vm.quickSell(p, fraction); onDismiss() }) { Text("確認賣出") } },
-                      dismissButton = { TextButton(onClick = { sellFraction = null }) { Text("返回") } })
-                  return
+              val revision = remember { vm.accountRevision }
+              val live = remember { vm.useSchwab }
+              var fraction by remember(p.symbol) { mutableStateOf(1.0) }
+              var confirmationQty by remember { mutableStateOf<Double?>(null) }
+              var daily by remember(p.symbol) { mutableStateOf<app.schwabtrader.Quote?>(null) }
+              LaunchedEffect(p.symbol) {
+                  while (true) {
+                      try { daily = vm.yahoo.quote(p.symbol)?.takeIf { it.symbol == p.symbol } ?: daily }
+                      catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                      catch (_: Exception) { }
+                      delay(15000)
+                  }
               }
-              AlertDialog(
-                  onDismissRequest = onDismiss,
-                  containerColor = C.card,
-                  title = { Text(p.symbol + " ・ " + fmtQty(p.qty) + " 股") },
-                  text = {
-                      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                          Text(
-                              "市值 " + fmtMoney(p.value) + "　損益 " + fmtSigned(p.pl) + "（" + fmtPct(p.dayPlPct) + " 今日）",
-                              color = pnlColor(p.pl, ud), fontSize = 13.sp,
-                          )
-                          if (vm.useSchwab) {
-                              Text(
-                                  "將以嘉信真實帳戶送出市價賣單" + (if (vm.tradingEnabled) "" else "（真實下單尚未開啟）"),
-                                  color = Orange, fontSize = 12.sp,
-                              )
-                          }
-                          Button(
-                              onClick = { sellFraction = 1.0 },
-                              modifier = Modifier.fillMaxWidth(),
-                              colors = ButtonDefaults.buttonColors(containerColor = ud.second, contentColor = Color.White),
-                          ) { Text("一鍵全部賣出（市價）", fontWeight = FontWeight.Bold) }
-                          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                              for (f in listOf(0.25, 0.5, 0.75)) {
-                                  OutlinedButton(onClick = { sellFraction = f }, Modifier.weight(1f)) {
-                                      Text("賣 " + (f * 100).toInt() + "%", fontSize = 13.sp)
-                                  }
-                              }
-                          }
-                          OutlinedButton(onClick = { onDismiss(); vm.openDetail(p.symbol) }, Modifier.fillMaxWidth()) {
-                              Text("查看走勢")
+              if (revision != vm.accountRevision || live != vm.useSchwab) { LaunchedEffect(Unit) { onDismiss() }; return }
+              val qty = floor(p.qty * fraction).toInt()
+              val last = daily?.last?.takeIf { it > 0 } ?: (if (p.qty != 0.0) p.value / p.qty else 0.0)
+              val cost = p.avg * p.qty
+              val pct = if (cost > 0) p.pl / cost * 100 else 0.0
+              val canSell = qty > 0 && !vm.busy && (!live || (vm.tradingEnabled && !vm.authBlocked && !vm.orderUncertain))
+              androidx.compose.material3.ModalBottomSheet(onDismissRequest = onDismiss, containerColor = C.card, sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+                  Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Column(Modifier.weight(1f)) { Text(p.symbol, fontSize = 25.sp, fontWeight = FontWeight.Bold); Text(p.desc.ifBlank { "持倉詳情" }, color = C.sub, fontSize = 12.sp) }
+                          TextButton(onClick = { onDismiss(); vm.openDetail(p.symbol) }) { Text("走勢 ›") }
+                      }
+                      Text("持倉市值 USD", color = C.sub, fontSize = 12.sp)
+                      Text(fmtMoney(p.value), fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                      Text(fmtSigned(p.pl) + " (" + fmtPct(pct) + ")", color = pnlColor(p.pl, ud), fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                      PositionPair("持有股數", fmtQty(p.qty), "平均成本", fmtPrice(p.avg))
+                      PositionPair("持倉總成本", fmtMoney(cost), "現價／估算", if (last > 0) fmtPrice(last) else "--")
+                      androidx.compose.material3.HorizontalDivider(color = C.border)
+                      Text("當日詳情", fontWeight = FontWeight.Bold)
+                      PositionPair("今日持倉損益", fmtSigned(p.dayPl), "今日漲跌幅", fmtPct(p.dayPlPct))
+                      fun price(v: Double?) = if (v != null && v > 0) fmtPrice(v) else "--"
+                      PositionPair("開盤", price(daily?.open), "昨收", price(daily?.close))
+                      PositionPair("最高", price(daily?.high), "最低", price(daily?.low))
+                      Text("成交量 " + (daily?.let { fmtVol(it.volume) } ?: "--") + " · " + (daily?.marketTime?.takeIf { it > 0 }?.let { SimpleDateFormat("MM/dd HH:mm", Locale.US).format(Date(if (it < 100000000000L) it * 1000 else it)) } ?: "行情尚未更新"), color = C.sub, fontSize = 11.sp)
+                      androidx.compose.material3.HorizontalDivider(color = C.border)
+                      Text("市價賣出", fontWeight = FontWeight.Bold)
+                      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          for (f in listOf(0.25, 0.5, 0.75, 1.0)) {
+                              OutlinedButton(onClick = { fraction = f }, modifier = Modifier.weight(1f), enabled = !vm.busy) { Text((f*100).toInt().toString()+"%", fontSize = 12.sp, color = if (fraction == f) ud.second else C.sub) }
                           }
                       }
-                  },
-                  confirmButton = { TextButton(onClick = onDismiss) { Text("關閉") } },
-              )
+                      PositionPair("賣出股數", qty.toString(), "預估金額", if (last > 0) fmtMoney(qty * last) else "--")
+                      if (live) Text("嘉信真實交易 · 仍需確認", color = Orange, fontSize = 12.sp)
+                      Button(onClick = { if (live || vm.confirmOrders) confirmationQty = p.qty else { vm.quickSell(p, fraction); onDismiss() } }, enabled = canSell, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = ud.second, contentColor = Color.White)) { Text(if (fraction == 1.0) "一鍵全部賣出" else "賣出 $qty 股", fontWeight = FontWeight.Bold) }
+                      Spacer(Modifier.height(16.dp))
+                  }
+              }
+              confirmationQty?.let { originalQty ->
+                  AlertDialog(onDismissRequest = { confirmationQty = null }, containerColor = C.card,
+                      title = { Text(if (live) "確認真實市價賣單" else "確認賣出") },
+                      text = { Text(p.symbol + " × " + floor(originalQty * fraction).toInt() + " 股；成交價可能不同。" + if (live) "\n嘉信真實交易" else "") },
+                      confirmButton = { TextButton(enabled = canSell && p.qty == originalQty, onClick = { if (p.qty == originalQty && revision == vm.accountRevision) { vm.quickSell(p, fraction); onDismiss() } }) { Text("確認賣出") } },
+                      dismissButton = { TextButton(onClick = { confirmationQty = null }) { Text("返回") } })
+              }
+          }
+
+          @Composable
+          private fun PositionPair(a: String, av: String, b: String, bv: String) {
+              Row(Modifier.fillMaxWidth()) {
+                  Column(Modifier.weight(1f)) { Text(a, color = C.sub, fontSize = 12.sp); Text(av, fontWeight = FontWeight.Medium, fontSize = 15.sp) }
+                  Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) { Text(b, color = C.sub, fontSize = 12.sp); Text(bv, fontWeight = FontWeight.Medium, fontSize = 15.sp) }
+              }
           }
           __EOF__
           mkdir -p "$(dirname 'app/src/main/res/drawable/ic_launcher_fg.xml')"
@@ -4832,7 +4932,7 @@ jobs:
           cat > 'app/src/main/res/values/strings.xml' <<'__EOF__'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="app_name">Schwab Trader 5.0.1</string>
+              <string name="app_name">Schwab Trader 5.1.0</string>
           </resources>
           __EOF__
           mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
@@ -5128,7 +5228,7 @@ jobs:
                       val position = vm.positions.firstOrNull { it.symbol == vm.symbol }
                       CardBox(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                           Text("我的持倉", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                          Text(vm.accountLabel + if (vm.useSchwab) "（真實）" else "（模擬）", color = C.sub, fontSize = 12.sp)
+                          if (vm.useSchwab) Text("嘉信真實交易", color = C.sub, fontSize = 12.sp)
                           if (vm.useSchwab && vm.authBlocked) Text("帳戶授權已鎖定", color = C.sub, fontSize = 12.sp)
                           else if (position == null) Text(if (vm.balances == null) "帳戶資料尚未載入" else "目前沒有持倉", color = C.sub, fontSize = 13.sp)
                           else {
@@ -5534,12 +5634,14 @@ jobs:
               }
           }
           __EOF__
-          grep -F 'versionName = "5.0.1"' app/build.gradle.kts
-          grep -F 'versionCode = 9' app/build.gradle.kts
+          grep -F 'versionName = "5.1.0"' app/build.gradle.kts
+          grep -F 'versionCode = 10' app/build.gradle.kts
           grep -F 'HOT("熱門")' app/src/main/java/app/schwabtrader/Models.kt
           grep -F 'H4("4H", true)' app/src/main/java/app/schwabtrader/Models.kt
-          grep -F 'V5.0.1 · Build 9' app/src/main/java/app/schwabtrader/MainActivity.kt
-          grep -F '帳戶 2' app/src/main/java/app/schwabtrader/AppVM.kt
+          grep -F 'V5.1.0 · Build 10' app/src/main/java/app/schwabtrader/MainActivity.kt
+          grep -F 'fun unlockAdvanced' app/src/main/java/app/schwabtrader/AppVM.kt
+          grep -F 'ModalBottomSheet' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
+          grep -F 'private fun AdvancedSettingsScreen' app/src/main/java/app/schwabtrader/ui/SettingsScreen.kt
           test -s app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
           test -s app/src/main/java/app/schwabtrader/ui/HotScreen.kt
           find . -type f | sort
@@ -5581,19 +5683,19 @@ jobs:
           test -x "$tools/aapt2"
           "$tools/aapt2" dump badging "$apk" > apk-badging.txt
           head -n 5 apk-badging.txt
-          grep -F "package: name='app.schwabtrader' versionCode='9' versionName='5.0.1'" apk-badging.txt
-          grep -F "application-label:'Schwab Trader 5.0.1'" apk-badging.txt
+          grep -F "package: name='app.schwabtrader' versionCode='10' versionName='5.1.0'" apk-badging.txt
+          grep -F "application-label:'Schwab Trader 5.1.0'" apk-badging.txt
           "$tools/apksigner" verify --print-certs "$apk" > apk-signature.txt
           mkdir -p verified-release
-          name="SchwabTrader-v5.0.1-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
+          name="SchwabTrader-v5.1.0-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
           cp "$apk" "verified-release/$name"
           cp apk-badging.txt apk-signature.txt verified-release/
           (
             cd verified-release
             sha256sum "$name" > SHA256SUMS.txt
             {
-              echo "versionName=5.0.1"
-              echo "versionCode=9"
+              echo "versionName=5.1.0"
+              echo "versionCode=10"
               echo "applicationId=app.schwabtrader"
               echo "ref=$GITHUB_REF"
               echo "commit=$GITHUB_SHA"
@@ -5603,7 +5705,7 @@ jobs:
             } > BUILD-INFO.txt
           )
           {
-            echo '## Verified SchwabTrader V5.0.1'
+            echo '## Verified SchwabTrader V5.1.0'
             echo "- APK: $name"
             echo "- Branch/ref: $GITHUB_REF"
             echo "- Commit: $GITHUB_SHA"
@@ -5614,7 +5716,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: SchwabTrader-v5.0.1-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          name: SchwabTrader-v5.1.0-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: verified-release/
           if-no-files-found: error
           compression-level: 0
