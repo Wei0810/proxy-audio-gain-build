@@ -1,5 +1,5 @@
-name: SchwabTrader V9.4.0 Verified APK
-run-name: V9.4.0 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
+name: SchwabTrader V9.4.1 Verified APK
+run-name: V9.4.1 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
 on:
   workflow_dispatch:
 permissions:
@@ -13,7 +13,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "BUILD_VERSION=9.4.0 VERSION_CODE=20 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "BUILD_VERSION=9.4.1 VERSION_CODE=21 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
           rm -rf SchwabTrader
           mkdir -p SchwabTrader && cd SchwabTrader
           mkdir -p "$(dirname 'app/build.gradle.kts')"
@@ -32,8 +32,8 @@ jobs:
                   applicationId = "app.schwabtrader"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 20
-                  versionName = "9.4.0"
+                  versionCode = 21
+                  versionName = "9.4.1"
                   resourceConfigurations += listOf("zh-rTW", "en")
               }
           
@@ -336,7 +336,7 @@ jobs:
                   private set
           
           
-              var foreground by mutableStateOf(false)
+              var appInForeground by mutableStateOf(false)
                   private set
               private var fg = false
               var indexTrends by mutableStateOf<Map<String, List<Candle>>>(emptyMap())
@@ -366,7 +366,7 @@ jobs:
           
               fun setForeground(f: Boolean) {
                   fg = f
-                  foreground = f
+                  appInForeground = f
                   if (f) { startLoop(); if (chartVisible) refreshCandles() } else { lockAdvanced(); loopJob?.cancel(); watchJob?.cancel(); workingJob?.cancel(); alertJob?.cancel(); hotJob?.cancel(); hotAttemptAt = 0L; cancelChart(); quoteRefreshJob?.cancel(); quoteLoading = false; accountRefreshJob?.cancel(); updateTradingEnabled(false) }
                   updateStreaming()
               }
@@ -1359,7 +1359,7 @@ jobs:
                           Tab.ASSETS -> screenState.SaveableStateProvider("assets") { AssetsScreen(vm) }
                       }
                   }
-                  if (!vm.isDetail) Text("V9.4.0 · Build 20", color = C.sub, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
+                  if (!vm.isDetail) Text("V9.4.1 · Build 21", color = C.sub, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
                   if (!vm.isDetail) NavigationBar(containerColor = C.card) {
                       for (t in Tab.entries) NavigationBarItem(
                           selected = vm.tab == t,
@@ -4210,7 +4210,7 @@ jobs:
                       }
                   }) {
                       Text(tr("版本", "Version"), color = C.sub, fontSize = 12.sp)
-                      Text("9.4.0 · Build 20", fontWeight = FontWeight.Medium)
+                      Text("9.4.1 · Build 21", fontWeight = FontWeight.Medium)
                   }
               }
               if (prompt) AlertDialog(onDismissRequest = { prompt = false; pin = "" }, containerColor = C.card,
@@ -5362,7 +5362,7 @@ jobs:
           cat > 'app/src/main/res/values/strings.xml' <<'__EOF__'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="app_name">Schwab Trader 9.4.0</string>
+              <string name="app_name">Schwab Trader 9.4.1</string>
           </resources>
           __EOF__
           mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
@@ -6545,8 +6545,8 @@ jobs:
           
           @Composable
           fun IndexTrendRefresh(vm: AppVM) {
-              LaunchedEffect(vm.foreground) {
-                  if (!vm.foreground) return@LaunchedEffect
+              LaunchedEffect(vm.appInForeground) {
+                  if (!vm.appInForeground) return@LaunchedEffect
                   while (true) {
                       for (sym in vm.indexSymbols) {
                           try {
@@ -6594,8 +6594,8 @@ jobs:
               var more by remember(selected) { mutableIntStateOf(0) }
               val page = selected?.let { vm.sectorPages[it] }
               BackHandler { if (selected != null) select(null) else close() }
-              LaunchedEffect(vm.foreground, selected, refresh, more) {
-                  if (!vm.foreground) return@LaunchedEffect
+              LaunchedEffect(vm.appInForeground, selected, refresh, more) {
+                  if (!vm.appInForeground) return@LaunchedEffect
                   if (selected == null) {
                       while (true) {
                           loading = true; error = null
@@ -6809,8 +6809,8 @@ jobs:
               val theme = TechThemes.themes.firstOrNull { it.id == selected }
               val stats = remember(snap, capWeighted) { TechThemes.themes.associateWith { TechThemes.stats(it, snap?.rows.orEmpty(), capWeighted) } }
               BackHandler { if (selected != null) select(null) else close() }
-              LaunchedEffect(vm.foreground, refresh) {
-                  if (!vm.foreground) return@LaunchedEffect
+              LaunchedEffect(vm.appInForeground, refresh) {
+                  if (!vm.appInForeground) return@LaunchedEffect
                   while (true) {
                       val cached = vm.techSnapshot
                       if (refresh == 0 && cached != null && System.currentTimeMillis() - cached.at < 90_000L) {
@@ -6931,15 +6931,17 @@ jobs:
               }
           }
           __EOF__
+          grep -F 'var appInForeground by mutableStateOf(false)' app/src/main/java/app/schwabtrader/AppVM.kt
+          if grep -En 'var[[:space:]]+foreground[[:space:]]+(by|=|:)' app/src/main/java/app/schwabtrader/AppVM.kt; then exit 1; fi
           grep -F 'fun TechHeatmapScreen' app/src/main/java/app/schwabtrader/ui/TechHeatmapScreen.kt
           grep -F 'suspend fun companyProfile' app/src/main/java/app/schwabtrader/YahooApi.kt
           grep -F 'fun OverviewGrid' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
           grep -F 'fun FundamentalsGrid' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
-          grep -F 'versionName = "9.4.0"' app/build.gradle.kts
-          grep -F 'versionCode = 20' app/build.gradle.kts
+          grep -F 'versionName = "9.4.1"' app/build.gradle.kts
+          grep -F 'versionCode = 21' app/build.gradle.kts
           grep -F 'HOT("熱門")' app/src/main/java/app/schwabtrader/Models.kt
           grep -F 'H4("4H", true)' app/src/main/java/app/schwabtrader/Models.kt
-          grep -F 'V9.4.0 · Build 20' app/src/main/java/app/schwabtrader/MainActivity.kt
+          grep -F 'V9.4.1 · Build 21' app/src/main/java/app/schwabtrader/MainActivity.kt
           grep -F 'fun unlockAdvanced' app/src/main/java/app/schwabtrader/AppVM.kt
           grep -F 'ModalBottomSheet' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
           grep -F 'private fun AdvancedSettingsScreen' app/src/main/java/app/schwabtrader/ui/SettingsScreen.kt
@@ -6993,19 +6995,19 @@ jobs:
           test -x "$tools/aapt2"
           "$tools/aapt2" dump badging "$apk" > apk-badging.txt
           head -n 5 apk-badging.txt
-          grep -F "package: name='app.schwabtrader' versionCode='20' versionName='9.4.0'" apk-badging.txt
-          grep -F "application-label:'Schwab Trader 9.4.0'" apk-badging.txt
+          grep -F "package: name='app.schwabtrader' versionCode='21' versionName='9.4.1'" apk-badging.txt
+          grep -F "application-label:'Schwab Trader 9.4.1'" apk-badging.txt
           "$tools/apksigner" verify --print-certs "$apk" > apk-signature.txt
           mkdir -p verified-release
-          name="SchwabTrader-v9.4.0-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
+          name="SchwabTrader-v9.4.1-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
           cp "$apk" "verified-release/$name"
           cp apk-badging.txt apk-signature.txt verified-release/
           (
             cd verified-release
             sha256sum "$name" > SHA256SUMS.txt
             {
-              echo "versionName=9.4.0"
-              echo "versionCode=20"
+              echo "versionName=9.4.1"
+              echo "versionCode=21"
               echo "applicationId=app.schwabtrader"
               echo "ref=$GITHUB_REF"
               echo "commit=$GITHUB_SHA"
@@ -7015,7 +7017,7 @@ jobs:
             } > BUILD-INFO.txt
           )
           {
-            echo '## Verified SchwabTrader V9.4.0'
+            echo '## Verified SchwabTrader V9.4.1'
             echo "- APK: $name"
             echo "- Branch/ref: $GITHUB_REF"
             echo "- Commit: $GITHUB_SHA"
@@ -7026,7 +7028,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: SchwabTrader-v9.4.0-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          name: SchwabTrader-v9.4.1-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: verified-release/
           if-no-files-found: error
           compression-level: 0
