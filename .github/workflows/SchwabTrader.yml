@@ -1,5 +1,5 @@
-name: SchwabTrader V9.6.0 Verified APK
-run-name: V9.6.0 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
+name: SchwabTrader V9.8.0 Verified APK
+run-name: V9.8.0 · ${{ github.ref_name }} · ${{ github.sha }} · Run ${{ github.run_number }}
 on:
   workflow_dispatch:
 permissions:
@@ -13,7 +13,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "BUILD_VERSION=9.6.0 VERSION_CODE=23 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "BUILD_VERSION=9.8.0 VERSION_CODE=25 REF=$GITHUB_REF SHA=$GITHUB_SHA RUN=$GITHUB_RUN_ID ATTEMPT=$GITHUB_RUN_ATTEMPT"
           rm -rf SchwabTrader
           mkdir -p SchwabTrader && cd SchwabTrader
           mkdir -p "$(dirname 'app/build.gradle.kts')"
@@ -32,8 +32,8 @@ jobs:
                   applicationId = "app.schwabtrader"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 23
-                  versionName = "9.6.0"
+                  versionCode = 25
+                  versionName = "9.8.0"
                   resourceConfigurations += listOf("zh-rTW", "en")
               }
           
@@ -70,7 +70,6 @@ jobs:
               testImplementation("junit:junit:4.13.2")
               implementation(platform("androidx.compose:compose-bom:2024.10.01"))
               implementation("androidx.activity:activity-compose:1.9.3")
-              implementation("androidx.browser:browser:1.8.0")
               implementation("androidx.compose.ui:ui")
               implementation("androidx.compose.foundation:foundation")
               implementation("androidx.compose.material3:material3")
@@ -93,19 +92,10 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
           
-              <queries>
-                  <intent>
-                      <action android:name="android.support.customtabs.action.CustomTabsService" />
-                  </intent>
-                  <intent>
-                      <action android:name="android.intent.action.VIEW" />
-                      <category android:name="android.intent.category.BROWSABLE" />
-                      <data android:scheme="https" />
-                  </intent>
-              </queries>
               <application
                   android:name=".App"
                   android:allowBackup="false"
+                  android:usesCleartextTraffic="false"
                   android:icon="@mipmap/ic_launcher"
                   android:label="@string/app_name"
                   android:theme="@style/Theme.App">
@@ -205,6 +195,8 @@ jobs:
               var quoteError by mutableStateOf<String?>(null)
                   private set
               var bottomTab by mutableStateOf(TradeBottom.POSITIONS)
+              // Session-only selection: local/API engine and official web ticket never share an order form.
+              var inlineSchwabTrade by mutableStateOf(false)
               var showSettings by mutableStateOf(false)
               var showSchwabLogin by mutableStateOf(false)
               var busy by mutableStateOf(false)
@@ -1230,7 +1222,7 @@ jobs:
           mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/MainActivity.kt')"
           cat > 'app/src/main/java/app/schwabtrader/MainActivity.kt' <<'__EOF__'
           package app.schwabtrader
-          
+
           import android.graphics.Color as AColor
           import android.os.Bundle
           import androidx.activity.ComponentActivity
@@ -1241,7 +1233,7 @@ jobs:
           import androidx.compose.material3.NavigationBarItemDefaults
           import app.schwabtrader.ui.StockDetailScreen
           import app.schwabtrader.ui.HotScreen
-          import app.schwabtrader.ui.rootSwipe
+          import app.schwabtrader.ui.pagerSwipe
           import app.schwabtrader.ui.LocalSwipeBlocks
           import app.schwabtrader.ui.SwipeBlocks
           import androidx.activity.SystemBarStyle
@@ -1249,6 +1241,14 @@ jobs:
           import androidx.activity.enableEdgeToEdge
           import androidx.activity.viewModels
           import androidx.compose.foundation.background
+          import androidx.compose.foundation.pager.HorizontalPager
+          import androidx.compose.foundation.pager.rememberPagerState
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.setValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.rememberCoroutineScope
+          import kotlinx.coroutines.launch
+          import androidx.compose.animation.core.spring
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.layout.Box
           import androidx.compose.foundation.layout.Column
@@ -1281,11 +1281,11 @@ jobs:
           import app.schwabtrader.ui.SettingsScreen
           import app.schwabtrader.ui.TradeScreen
           import app.schwabtrader.ui.WebLoginScreen
-          
+
           class MainActivity : ComponentActivity() {
               private val vm: AppVM by viewModels()
               private var crashText: String = ""
-          
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   enableEdgeToEdge(
@@ -1306,17 +1306,17 @@ jobs:
                   }
                   setContent { AppRoot(vm) }
               }
-          
+
               override fun onStart() { super.onStart(); if (crashText.isEmpty()) vm.setForeground(true) }
               override fun onStop() { super.onStop(); if (crashText.isEmpty()) vm.setForeground(false) }
           }
-          
+
           /** Keeps the same snackbar message from popping up again and again. */
           private class MsgGate {
               var text: String = ""
               var at: Long = 0L
           }
-          
+
           @Composable
           private fun AppRoot(vm: AppVM) {
               val lightTheme = vm.lightTheme
@@ -1359,25 +1359,64 @@ jobs:
                   }
               }
           }
-          
+
           @Composable
+          @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
           private fun MainScaffold(vm: AppVM, screenState: androidx.compose.runtime.saveable.SaveableStateHolder) {
-              Column(Modifier.fillMaxSize().rootSwipe(vm.tab) { vm.selectTab(it) }) {
-                  Box(Modifier.weight(1f).fillMaxWidth().statusBarsPadding()) {
-                      if (vm.isDetail) {
-                          androidx.compose.runtime.key(vm.symbol) { StockDetailScreen(vm) }
-                      } else when (vm.tab) {
-                          Tab.MARKETS -> screenState.SaveableStateProvider("markets") { MarketsScreen(vm) }
-                          Tab.HOT -> screenState.SaveableStateProvider("hot") { HotScreen(vm) }
-                          Tab.TRADE -> TradeScreen(vm)
-                          Tab.ASSETS -> screenState.SaveableStateProvider("assets") { AssetsScreen(vm) }
+              val pager = rememberPagerState(initialPage = vm.tab.ordinal) { Tab.entries.size }
+              val scope = rememberCoroutineScope()
+              var settling by remember { mutableStateOf(false) }
+              // Explicit actions (detail -> trade, Android Back) remain authoritative.
+              LaunchedEffect(vm.tab) {
+                  val index = vm.tab.ordinal
+                  if (pager.currentPage != index || kotlin.math.abs(pager.currentPageOffsetFraction) > 0.001f) {
+                      pager.scrollToPage(index)
+                  }
+              }
+              fun settle(index: Int, explicit: Boolean = false) {
+                  if (settling) return
+                  val target = index.coerceIn(0, Tab.entries.lastIndex)
+                  val origin = vm.route
+                  settling = true
+                  scope.launch {
+                      try {
+                          pager.animateScrollToPage(target, animationSpec = spring(dampingRatio = 1f, stiffness = 420f))
+                          // Only commit route after the animation, and never overwrite a newer explicit action.
+                          if (vm.route == origin && (target != origin.tab.ordinal || explicit)) vm.selectTab(Tab.entries[target])
+                      } finally { settling = false }
+                  }
+              }
+              BackHandler(enabled = settling) { }
+              Column(Modifier.fillMaxSize().pagerSwipe(pager, vm.tab, { settling }) { settle(it) }) {
+                  HorizontalPager(
+                      state = pager,
+                      modifier = Modifier.weight(1f).fillMaxWidth().statusBarsPadding(),
+                      // Gesture ownership is resolved at first touch by pagerSwipe. Do not run a second competing recognizer.
+                      userScrollEnabled = false,
+                  ) { index ->
+                      val page = Tab.entries[index]
+                      Box(Modifier.fillMaxSize().background(C.bg)) {
+                          if (vm.isDetail && vm.tab == page) {
+                              androidx.compose.runtime.key(vm.symbol) { StockDetailScreen(vm) }
+                          } else when (page) {
+                              Tab.MARKETS -> screenState.SaveableStateProvider("markets") { MarketsScreen(vm) }
+                              Tab.HOT -> screenState.SaveableStateProvider("hot") { HotScreen(vm) }
+                              Tab.TRADE -> {
+                                  // Never compose an inactive WebView or a trade form with the detail ticker.
+                                  if (vm.tab == page || (!vm.isDetail && !vm.inlineSchwabTrade)) TradeScreen(vm)
+                                  else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                      Text(if (vm.inlineSchwabTrade) "嘉信交易" else "交易", color = C.sub, fontSize = 18.sp)
+                                  }
+                              }
+                              Tab.ASSETS -> screenState.SaveableStateProvider("assets") { AssetsScreen(vm) }
+                          }
                       }
                   }
-                  if (!vm.isDetail) Text("V9.6.0 · Build 23", color = C.sub, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
+                  if (!vm.isDetail) Text("V9.8.0 · Build 25", color = C.sub, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp))
                   if (!vm.isDetail) NavigationBar(containerColor = C.card) {
                       for (t in Tab.entries) NavigationBarItem(
-                          selected = vm.tab == t,
-                          onClick = { vm.selectTab(t) },
+                          selected = pager.currentPage == t.ordinal,
+                          onClick = { settle(t.ordinal, explicit = true) },
                           icon = { Text(when (t) { Tab.MARKETS -> "▥"; Tab.HOT -> "↗"; Tab.TRADE -> "⇄"; Tab.ASSETS -> "◉" }, fontSize = 23.sp, fontWeight = FontWeight.Bold) },
                           label = { Text(t.label, fontSize = 12.sp) },
                           colors = NavigationBarItemDefaults.colors(selectedIconColor = C.green, selectedTextColor = C.text, indicatorColor = C.card2, unselectedIconColor = C.sub, unselectedTextColor = C.sub),
@@ -3371,7 +3410,7 @@ jobs:
           mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/AssetsScreen.kt')"
           cat > 'app/src/main/java/app/schwabtrader/ui/AssetsScreen.kt' <<'__EOF__'
           package app.schwabtrader.ui
-          
+
           import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.horizontalScroll
@@ -3410,9 +3449,14 @@ jobs:
           import app.schwabtrader.fmtQty
           import app.schwabtrader.fmtSigned
           import java.util.Locale
-          
+
           @Composable
           fun AssetsScreen(vm: AppVM) {
+              var webAssets by remember { mutableStateOf(false) }
+              if (webAssets && vm.tab == Tab.ASSETS && !vm.isDetail) {
+                  SchwabInlineAssetsScreen(vm) { webAssets = false }
+                  return
+              }
               var selectedPosition by remember(vm.accountRevision) { mutableStateOf<String?>(null) }
               selectedPosition?.let { symbol ->
                   val position = vm.positions.firstOrNull { it.symbol == symbol }
@@ -3441,12 +3485,10 @@ jobs:
               Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                   Row(verticalAlignment = Alignment.CenterVertically) {
                       Text("資產", fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      TextButton(onClick = { webAssets = true }) { Text("嘉信") }
                       TextButton(onClick = { vm.requestAccountRefresh() }) { Text("更新") }
                       AccountChip(vm)
                       Text("設定", color = C.sub, modifier = Modifier.clickable { vm.showSettings = true }.padding(start = 10.dp, top = 8.dp, bottom = 8.dp, end = 4.dp))
-                  }
-                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                      SchwabWebEntry(assetView = true)
                   }
                   CardBox(Modifier.fillMaxWidth()) {
                       Text("帳戶淨值 USD", color = C.sub, fontSize = 12.sp)
@@ -3591,7 +3633,7 @@ jobs:
           mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/CandleChart.kt')"
           cat > 'app/src/main/java/app/schwabtrader/ui/CandleChart.kt' <<'__EOF__'
           package app.schwabtrader.ui
-          
+
           import androidx.compose.foundation.Canvas
           import androidx.compose.foundation.layout.Column
           import androidx.compose.foundation.layout.Row
@@ -3608,6 +3650,7 @@ jobs:
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.runtime.produceState
           import androidx.compose.runtime.remember
+          import androidx.compose.runtime.rememberUpdatedState
           import androidx.compose.runtime.setValue
           import androidx.compose.ui.Modifier
           import androidx.compose.ui.geometry.CornerRadius
@@ -3639,10 +3682,10 @@ jobs:
           import kotlinx.coroutines.withContext
           import kotlin.math.max
           import kotlin.math.min
-          
+
           private val MA1 = Color(0xFFF0B90B)
           private val MA2 = Color(0xFFB36AE2)
-          
+
           // Colours exactly as written in the 牛牛 formula (COLORrrggbb)
           private val V12 = Color(0xFFFFFFFF)
           private val V144 = Color(0xFFFF8D1E)
@@ -3656,7 +3699,7 @@ jobs:
           private val CYAN = Color(0xFF00FFFF)
           private val FAIL_BUY = Color(0xFFFF8000)
           private val FAIL_SELL = Color(0xFF999999)
-          
+
           /**
            * Candles + indicators. Pinch to zoom, drag to pan, long-press then drag for the crosshair, tap to dismiss it.
            * Historical OHLC stays sourced from Yahoo; quote ticks must not rewrite closed bars.
@@ -3668,12 +3711,13 @@ jobs:
               var visible by remember { mutableFloatStateOf(70f) }
               var back by remember { mutableFloatStateOf(0f) }
               var cross by remember { mutableStateOf<Offset?>(null) }
+              val candleCount by rememberUpdatedState(candles.size)
               val timeFmt = remember(tf) { SimpleDateFormat(if (tf.intraday) "MM/dd HH:mm" else "yy/MM/dd", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("America/New_York") } }
               val axisFmt = remember(tf) { SimpleDateFormat(if (tf.intraday) "MM/dd HH:mm" else "MM/dd/yy", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("America/New_York") } }
               val paint = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG) }
               val small = TextStyle(color = C.sub, fontSize = 10.sp)
               val tiny = TextStyle(color = C.sub, fontSize = 9.sp)
-          
+
               val showVol = "vol" in indicators
               val showMa = "ma" in indicators
               val prefix = remember(candles, showMa) { if (!showMa) DoubleArray(0) else DoubleArray(candles.size + 1).also { sums -> for (i in candles.indices) sums[i + 1] = sums[i] + candles[i].c } }
@@ -3684,7 +3728,7 @@ jobs:
               val vegas: VegasResult? by androidx.compose.runtime.key(candles, needVegas) { produceState<VegasResult?>(null) {
                   value = if (needVegas && candles.size > 2) withContext(Dispatchers.Default) { Vegas.compute(candles) } else null
               } }
-          
+
               Column(modifier) {
               Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                   TextButton(onClick = { visible = (visible * 1.4f).coerceIn(15f, 250f) }) { Text("−") }
@@ -3694,16 +3738,16 @@ jobs:
               }
               Canvas(
                   Modifier.weight(1f).fillMaxWidth()
-                      .pointerInput(candles.size) {
+                      .pointerInput(tf) {
                           detectTransformGestures { centroid, pan, zoom, _ ->
                               val width = (size.width - 62.dp.toPx()).coerceAtLeast(1f)
-                              val old = visible.coerceAtMost(candles.size.coerceAtLeast(1).toFloat())
+                              val old = visible.coerceAtMost(candleCount.coerceAtLeast(1).toFloat())
                               if (zoom.isFinite() && zoom > 0f) visible = (visible / zoom).coerceIn(15f, 250f)
-                              val next = visible.coerceAtMost(candles.size.coerceAtLeast(1).toFloat())
-                              val right = (candles.size - back.toInt()).coerceAtLeast(1)
+                              val next = visible.coerceAtMost(candleCount.coerceAtLeast(1).toFloat())
+                              val right = (candleCount - back.toInt()).coerceAtLeast(1)
                               val actualOld = old.coerceAtMost(right.toFloat())
-                              back = ProAnalytics.zoomBack(back, actualOld, next, centroid.x / width, pan.x / (width / next), candles.size)
-                                  .coerceAtMost(max(0, candles.size - 15).toFloat())
+                              back = ProAnalytics.zoomBack(back, actualOld, next, centroid.x / width, pan.x / (width / next), candleCount)
+                                  .coerceAtMost(max(0, candleCount - 15).toFloat())
                               cross = null
                           }
                       }
@@ -3746,7 +3790,7 @@ jobs:
                   val priceTop = 34.dp.toPx()
                   val volTop = plotH * 0.83f
                   val volH = plotH - volTop
-          
+
                   val total = candles.size
                   val liveIdx = total - 1
                   val last = candles[liveIdx].c
@@ -3754,9 +3798,9 @@ jobs:
                   val start = max(0, end - visible.toInt())
                   val n = end - start
                   val cw = plotW / n.toFloat()
-          
+
                   fun cd(g: Int): Candle = candles[g]
-          
+
                   var hi = Double.NEGATIVE_INFINITY
                   var lo = Double.POSITIVE_INFINITY
                   var vmax = 1.0
@@ -3768,7 +3812,7 @@ jobs:
                   val pad = (hi - lo) * 0.10
                   hi += pad; lo -= pad
                   fun y(p: Double): Float = priceTop + ((priceH - priceTop) * (1 - (p - lo) / (hi - lo))).toFloat()
-          
+
                   // grid + price axis
                   for (i in 0..4) {
                       val p = hi - (hi - lo) * i / 4.0
@@ -3825,7 +3869,7 @@ jobs:
                       drawPath(area, lineColor.copy(alpha = 0.12f))
                       drawPath(path, lineColor, style = Stroke(width = 2.2f))
                   }
-          
+
                   fun maAt(g: Int, p: Int): Double? {
                       if (g + 1 < p) return null
                       return (prefix[g + 1] - prefix[g + 1 - p]) / p
@@ -3843,7 +3887,7 @@ jobs:
                           }
                       }
                   }
-          
+
                   val vg = vegas
                   if (vg != null && vg.ema12.size == total) {
                       // EMA tunnel, clipped to the price pane
@@ -3904,7 +3948,7 @@ jobs:
                           }
                       }
                   }
-          
+
                   // last price line + tag
                   if (last > 0 && end == total) {
                       val k = cd(liveIdx)
@@ -3916,7 +3960,7 @@ jobs:
                   }
                   drawLine(C.border, Offset(plotW, 0f), Offset(plotW, plotH), 1f)
                   drawLine(C.border, Offset(0f, plotH), Offset(plotW, plotH), 1f)
-          
+
                   // header line: crosshair info or indicator legend
                   val cp = cross
                   if (cp != null && n > 0) {
@@ -4322,7 +4366,7 @@ jobs:
                       }
                   }) {
                       Text(tr("版本", "Version"), color = C.sub, fontSize = 12.sp)
-                      Text("9.6.0 · Build 23", fontWeight = FontWeight.Medium)
+                      Text("9.8.0 · Build 25", fontWeight = FontWeight.Medium)
                   }
               }
               if (prompt) AlertDialog(onDismissRequest = { prompt = false; pin = "" }, containerColor = C.card,
@@ -4708,7 +4752,7 @@ jobs:
           mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/TradeScreen.kt')"
           cat > 'app/src/main/java/app/schwabtrader/ui/TradeScreen.kt' <<'__EOF__'
           package app.schwabtrader.ui
-          
+
           import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.horizontalScroll
@@ -4777,17 +4821,21 @@ jobs:
           import java.util.Locale
           import kotlin.math.floor
           import kotlin.math.max
-          
+
           private val Orange = Color(0xFFFFB020)
           private val Gold = Color(0xFFF0B90B)
-          
+
           @Composable
           fun AccountChip(vm: AppVM) {
               if (vm.useSchwab) Text("真實交易" + if (vm.authBlocked || !vm.tradingEnabled) " · 鎖定" else "", color = Orange, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 6.dp))
           }
-          
+
           @Composable
           fun TradeScreen(vm: AppVM) {
+              if (vm.inlineSchwabTrade) {
+                  SchwabInlineTradeScreen(vm)
+                  return
+              }
               val ud = LocalUpDown.current
               val q = vm.quote
               var now by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
@@ -4810,11 +4858,12 @@ jobs:
                       flash = 0
                   }
               }
-          
+
               Column(Modifier.fillMaxSize()) {
                   Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                       if (vm.route.tradeBack != null) TextButton(onClick = { vm.goBack() }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp)) { Text("‹ 返回") }
                       Text("交易", fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      TextButton(onClick = { vm.inlineSchwabTrade = true }, enabled = vm.canTradeSymbol && !vm.selectingTradeSymbol) { Text("嘉信") }
                       TextButton(onClick = { vm.openDetail(vm.symbol, vm.quote) }) { Text("詳情") }
                       Box2(if (!vm.online) C.red else if (vm.yahooLive) C.green else C.sub)
                       Text(if (!vm.online) "離線" else if (vm.yahooLive) "串流" else "輪詢", color = C.sub, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp, end = 10.dp))
@@ -4824,7 +4873,7 @@ jobs:
                   Row(Modifier.fillMaxWidth().blockRootSwipe().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
                       for (s in vm.watchlist) Pill(s, s == vm.symbol) { vm.changeSymbol(s) }
                   }
-          
+
                   Row(Modifier.fillMaxWidth().padding(16.dp, 6.dp), verticalAlignment = Alignment.CenterVertically) {
                       Column(Modifier.weight(1f).clickable { showSymbol = true }) {
                           Row(verticalAlignment = Alignment.CenterVertically) {
@@ -4866,7 +4915,7 @@ jobs:
                       StatText("昨收", q?.close?.takeIf { it > 0 }?.let { fmtPrice(it) } ?: "--")
                       StatText("52週", if ((q?.low52 ?: 0.0) > 0) fmtPrice(q!!.low52) + "–" + fmtPrice(q.high52) else "--")
                   }
-          
+
                   Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                       Text("K 線圖", color = C.sub, fontSize = 13.sp, modifier = Modifier.weight(1f))
                       Switch(vm.chartOn, { vm.showChart(it) }, colors = SwitchDefaults.colors(checkedTrackColor = C.green))
@@ -4875,13 +4924,7 @@ jobs:
                       if (!fullChart) ChartPanel(vm, vm.chartHeight, { showPeriods = true }, { showIndicators = true }, { fullChart = true })
                       else Spacer(Modifier.height(vm.chartHeight.dp))
                   }
-          
-                  if (vm.canTradeSymbol && !vm.selectingTradeSymbol) {
-                      Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                          Spacer(Modifier.weight(1f))
-                          SchwabWebEntry(symbol = vm.symbol)
-                      }
-                  }
+
                   androidx.compose.runtime.key(vm.symbol, vm.accountRevision, vm.useSchwab) {
                       if (vm.compactTrade) {
                           Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -4897,7 +4940,7 @@ jobs:
                   Spacer(Modifier.height(24.dp))
                   }
               }
-          
+
               if (fullChart && vm.chartOn) {
                   androidx.compose.ui.window.Dialog(onDismissRequest = { fullChart = false }, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
                       Column(Modifier.fillMaxSize().background(C.bg).padding(10.dp)) {
@@ -4917,7 +4960,7 @@ jobs:
               if (showIndicators) IndicatorDialog(vm) { showIndicators = false }
               if (showSymbol) SymbolDialog("切換代號", vm.watchlist.toList(), onDismiss = { showSymbol = false }, search = { vm.search(it) }) { vm.changeSymbol(it); showSymbol = false }
           }
-          
+
           @Composable
           internal fun ChartToolbar(vm: AppVM, periods: () -> Unit, indicators: () -> Unit, expand: () -> Unit, full: Boolean = false) {
               Row(Modifier.fillMaxWidth().blockRootSwipe().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 2.dp)) {
@@ -4931,26 +4974,27 @@ jobs:
                   Pill("更新", false) { vm.retryChart() }
               }
           }
-          
+
           @Composable
           internal fun ChartBody(vm: AppVM, modifier: Modifier) {
+              val chartTouchArea = modifier.blockRootSwipe()
               if (vm.candles.isEmpty() && vm.chartLoading) {
-                  Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                  Column(chartTouchArea, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                       androidx.compose.material3.CircularProgressIndicator(Modifier.size(26.dp))
                       Text("載入 K 線…", color = C.sub, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
                   }
               } else if (vm.candles.isEmpty() && vm.chartError != null) {
-                  Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                  Column(chartTouchArea, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                       Text(vm.chartError.orEmpty(), color = C.sub, fontSize = 13.sp)
                       TextButton(onClick = { vm.retryChart() }, enabled = !vm.chartLoading) { Text("重試") }
                   }
               } else {
                   androidx.compose.runtime.key(vm.symbol, vm.tf) {
-                      CandleChart(vm.candles, vm.tf, vm.indicators, vm.chartLine, modifier.padding(horizontal = 8.dp))
+                      CandleChart(vm.candles, vm.tf, vm.indicators, vm.chartLine, chartTouchArea.padding(horizontal = 8.dp))
                   }
               }
           }
-          
+
           @Composable
           internal fun ChartStatus(vm: AppVM) {
               val stamp = remember(vm.chartUpdatedAt) {
@@ -4958,14 +5002,14 @@ jobs:
               }
               Text(if (vm.chartLoading) "更新中 · " + stamp else (vm.chartError?.let { (if (vm.candles.isNotEmpty()) "保留快取 · " else "") + it } ?: "$stamp"), color = if (vm.chartError != null) Orange else C.sub, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
           }
-          
+
           @Composable
           internal fun ChartPanel(vm: AppVM, height: Int, periods: () -> Unit, indicators: () -> Unit, expand: () -> Unit) {
               ChartToolbar(vm, periods, indicators, expand)
               ChartBody(vm, Modifier.fillMaxWidth().height(height.dp))
               ChartStatus(vm)
           }
-          
+
           @Composable
           fun PeriodDialog(vm: AppVM, onDismiss: () -> Unit) {
               AlertDialog(
@@ -4985,12 +5029,12 @@ jobs:
                   confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
               )
           }
-          
+
           @Composable
           private fun Box2(color: Color) {
               Spacer(Modifier.size(8.dp).background(color, RoundedCornerShape(4.dp)))
           }
-          
+
           @Composable
           private fun StatText(label: String, value: String) {
               Row {
@@ -4999,13 +5043,13 @@ jobs:
                   Text(value, fontSize = 12.sp, fontWeight = FontWeight.Medium)
               }
           }
-          
+
           @Composable
           private fun OrderForm(vm: AppVM) {
               val ud = LocalUpDown.current
               val q = vm.quote
               val last = q?.last ?: 0.0
-          
+
               var buy by remember(vm.symbol, vm.accountRevision) { mutableStateOf(true) }
               var limitMode by remember(vm.symbol, vm.accountRevision) { mutableStateOf(false) }
               var stopMode by remember(vm.symbol, vm.accountRevision) { mutableStateOf(false) }
@@ -5025,7 +5069,7 @@ jobs:
               var confirm by remember(vm.symbol, vm.accountRevision) { mutableStateOf(false) }
               var confirmedQty by remember(vm.symbol, vm.accountRevision) { mutableStateOf(0) }
               var confirmedRef by remember(vm.symbol, vm.accountRevision) { mutableStateOf(0.0) }
-          
+
               val limit = priceText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
               val marketRef = if (!vm.useSchwab && q != null) ExecutionModel.price(q, buy, clock) else last
               val ref = if (limitMode || stopMode) (limit ?: last) else marketRef
@@ -5037,17 +5081,19 @@ jobs:
               val tp = if (tpOn && buy) tpText.toDoubleOrNull() else null
               val sl = if (tpOn && buy) slText.toDoubleOrNull() else null
               val blocked = vm.useSchwab && (!vm.tradingEnabled || vm.authBlocked || vm.orderUncertain)
-          
-              LaunchedEffect(vm.pickedPrice) {
+
+              LaunchedEffect(vm.pickedPrice, vm.tab, vm.isDetail) {
+                  if (vm.tab != Tab.TRADE || vm.isDetail) return@LaunchedEffect
                   vm.pickedPrice?.let { limitMode = true; stopMode = false; priceText = fmtPrice(it); vm.pickedPrice = null }
               }
-              LaunchedEffect(vm.orderSeq) {
+              LaunchedEffect(vm.orderSeq, vm.tab, vm.isDetail) {
+                  if (vm.tab != Tab.TRADE || vm.isDetail) return@LaunchedEffect
                   qtyText = ""; amountText = ""; pct = 0f
                   if (vm.orderSeq > 0) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
               }
-          
+
               fun qtyFor(p: Double): Int = if (ref <= 0) 0 else if (buy) floor(p * avail / ref).toInt() else floor(p * held).toInt()
-          
+
               Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                   Row(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(4.dp)) {
                       Text("買入", Modifier.weight(1f).clickable { buy = true; pct = 0f }.background(if (buy) C.buyBg else Color.Transparent, RoundedCornerShape(8.dp)).padding(vertical = 8.dp),
@@ -5065,7 +5111,7 @@ jobs:
                       Text("市價", color = C.sub, fontSize = 11.sp)
                       Text("≈ " + (if (marketRef > 0) fmtPrice(marketRef) else "--"), fontSize = 18.sp, fontWeight = FontWeight.Medium)
                   }
-          
+
                   if (limitMode) Row(Modifier.fillMaxWidth().blockRootSwipe().horizontalScroll(rememberScrollState())) {
                       Pill("最新價", false) { if (last > 0) priceText = fmtPrice(last) }
                       vm.bids.firstOrNull()?.let { b -> Pill("Bid", false) { priceText = fmtPrice(b.price) } }
@@ -5099,7 +5145,7 @@ jobs:
                           )
                       }
                   }
-          
+
                   Column(Modifier.fillMaxWidth().background(C.card, RoundedCornerShape(12.dp)).padding(12.dp)) {
                       Text("合計", color = C.sub, fontSize = 11.sp)
                       Text(if (qty > 0 && ref > 0) fmtMoney(qty * ref) else "--", fontSize = 16.sp)
@@ -5130,7 +5176,7 @@ jobs:
                           NumField(slText, { slText = it }, "止損價（低於現價）", Modifier.fillMaxWidth())
                       }
                   }
-          
+
                   if (buy && tpOn && qty > 0 && ref > 0) {
                       val reward = tp?.takeIf { it.isFinite() && it > ref }?.let { (it - ref) * qty }
                       val risk = sl?.takeIf { it.isFinite() && it > 0 && it < ref }?.let { (ref - it) * qty }
@@ -5167,10 +5213,10 @@ jobs:
                       )
                   }
               }
-          
+
               val dlgPos = vm.positions.firstOrNull { it.symbol == vm.symbol }
               if (posDialog && dlgPos != null) PositionDialog(vm, dlgPos) { posDialog = false }
-          
+
               if (confirm) {
                   val summary = buildString {
                       append(if (buy) "買入 " else "賣出 ").append(vm.symbol).append(" × ").append(confirmedQty).append(" 股\n")
@@ -5196,7 +5242,7 @@ jobs:
                   )
               }
           }
-          
+
           @Composable
           private fun StepButton(label: String, onClick: () -> Unit) {
               Text(
@@ -5204,7 +5250,7 @@ jobs:
                   modifier = Modifier.size(32.dp).clickable(onClick = onClick).background(C.card, RoundedCornerShape(8.dp)).padding(top = 3.dp),
               )
           }
-          
+
           @Composable
           private fun OrderBookView(vm: AppVM) {
               val ud = LocalUpDown.current
@@ -5225,7 +5271,7 @@ jobs:
                   for (l in bids) BookRow(l, maxSize, ud.first) { vm.pickedPrice = l.price }
               }
           }
-          
+
           @Composable
           private fun BookRow(l: BookLevel, maxSize: Double, color: Color, onClick: () -> Unit) {
               val frac = (l.size / maxSize).toFloat().coerceIn(0f, 1f)
@@ -5239,7 +5285,7 @@ jobs:
                   Text(fmtQty(l.size), fontSize = 12.sp, modifier = Modifier.padding(end = 2.dp))
               }
           }
-          
+
           @Composable
           private fun BottomSection(vm: AppVM) {
               var selectedPosition by remember(vm.accountRevision) { mutableStateOf<String?>(null) }
@@ -5338,8 +5384,8 @@ jobs:
                   )
               }
           }
-          
-          
+
+
           /** 指標管理: switch built-in indicators on or off. */
           @Composable
           fun IndicatorDialog(vm: AppVM, onDismiss: () -> Unit) {
@@ -5369,8 +5415,8 @@ jobs:
                   confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
               )
           }
-          
-          
+
+
           /** Position management, independent from stock navigation. */
           @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
           @Composable
@@ -5449,7 +5495,7 @@ jobs:
                       dismissButton = { TextButton(onClick = { confirmationQty = null }) { Text("返回") } })
               }
           }
-          
+
           @Composable
           private fun PositionPair(a: String, av: String, b: String, bv: String) {
               Row(Modifier.fillMaxWidth()) {
@@ -5481,7 +5527,7 @@ jobs:
           cat > 'app/src/main/res/values/strings.xml' <<'__EOF__'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="app_name">Schwab Trader 9.6.0</string>
+              <string name="app_name">Schwab Trader 9.8.0</string>
           </resources>
           __EOF__
           mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
@@ -5736,7 +5782,7 @@ jobs:
                       if (!vm.symbol.startsWith("^")) TextButton(onClick = { vm.toggleFavorite(vm.symbol) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
                           Text(if (vm.symbol in vm.watchlist) "★" else "☆", color = if (vm.symbol in vm.watchlist) Color(0xFFF0B90B) else C.sub, fontSize = 24.sp)
                       }
-                      if (vm.canTradeSymbol) Button(onClick = { vm.tradeFromDetail() }, enabled = q != null, shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) { Text("交易 ›", fontWeight = FontWeight.Bold) }
+                      if (vm.canTradeSymbol) Button(onClick = { vm.inlineSchwabTrade = false; vm.tradeFromDetail() }, enabled = q != null, shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) { Text("交易 ›", fontWeight = FontWeight.Bold) }
                   }
                   HorizontalDivider(color = C.border)
                   Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -5760,9 +5806,6 @@ jobs:
                       CardBox(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
                           Text("價格走勢", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                           if (!full) ChartPanel(vm, vm.chartHeight, { periods = true }, { indicators = true }, { full = true }) else Spacer(Modifier.height(vm.chartHeight.dp))
-                      }
-                      if (vm.canTradeSymbol) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
-                          SchwabWebEntry(symbol = vm.symbol)
                       }
                       Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
                           for (mode in listOf("概況", "分析", "持倉")) Pill(mode, section == mode) { section = mode }
@@ -6614,13 +6657,14 @@ jobs:
           mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/MarketPanelsUI.kt')"
           cat > 'app/src/main/java/app/schwabtrader/ui/MarketPanelsUI.kt' <<'__EOF__'
           package app.schwabtrader.ui
-          
+
           import androidx.activity.compose.BackHandler
           import androidx.compose.foundation.Canvas
           import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.gestures.awaitEachGesture
           import androidx.compose.foundation.gestures.awaitFirstDown
+          import androidx.compose.foundation.pager.PagerState
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.itemsIndexed
@@ -6646,7 +6690,7 @@ jobs:
           import app.schwabtrader.*
           import kotlinx.coroutines.CancellationException
           import kotlinx.coroutines.delay
-          
+
           class SwipeBlocks {
               var origin = Offset.Zero
               val areas = mutableMapOf<Any, Rect>()
@@ -6659,41 +6703,73 @@ jobs:
               DisposableEffect(registry, key) { onDispose { registry.areas.remove(key) } }
               return onGloballyPositioned { registry.areas[key] = it.boundsInRoot() }
           }
-          // Whole scaffold receives swipes, even when a child consumes movement. Sliders, multi-touch and long press stay local.
+          // A gesture belongs to its original touch region until every finger is lifted.
+          // Protected chart/slider/WebView/scroll-strip gestures are never consumed here.
           @Composable
-          fun Modifier.rootSwipe(tab: Tab, onSwitch: (Tab) -> Unit): Modifier {
+          @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+          fun Modifier.pagerSwipe(pager: PagerState, tab: Tab, isSettling: () -> Boolean, onSettle: (Int) -> Unit): Modifier {
               val registry = LocalSwipeBlocks.current
-              val switch by rememberUpdatedState(onSwitch)
-              return onGloballyPositioned { if (registry != null) registry.origin = it.positionInRoot() }.pointerInput(tab, registry) {
-              awaitEachGesture {
-                  val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                  val origin = down.position
-                  var blocked = registry?.let { r -> r.areas.values.any { it.contains(origin + r.origin) } } ?: false
-                  var horizontal = false
-                  var last = origin
-                  do {
-                      val event = awaitPointerEvent(PointerEventPass.Initial)
-                      val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                      val delta = change.position - origin
-                      if (event.changes.size > 1) blocked = true
-                      if (!horizontal && change.uptimeMillis - down.uptimeMillis > 350L) blocked = true
-                      if (!horizontal && kotlin.math.abs(delta.y) > 12.dp.toPx() && kotlin.math.abs(delta.y) >= kotlin.math.abs(delta.x)) blocked = true
-                      if (!blocked && !horizontal && kotlin.math.abs(delta.x) > 18.dp.toPx() && kotlin.math.abs(delta.x) > kotlin.math.abs(delta.y) * 1.5f) horizontal = true
-                      if (horizontal && !blocked) change.consume()
-                      last = change.position
-                  } while (change.pressed)
-                  if (!blocked && horizontal) {
-                      val next = MarketPanels.adjacent(tab.ordinal, Tab.entries.size, last.x-origin.x, last.y-origin.y, 48.dp.toPx())
-                      if (next != tab.ordinal) switch(Tab.entries[next])
+              val busy by rememberUpdatedState(isSettling)
+              val settle by rememberUpdatedState(onSettle)
+              return onGloballyPositioned { if (registry != null) registry.origin = it.positionInRoot() }.pointerInput(pager, registry, tab) {
+                  awaitEachGesture {
+                      val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                      if (busy() || pager.isScrollInProgress) {
+                          down.consume()
+                          do {
+                              val e = awaitPointerEvent(PointerEventPass.Initial)
+                              e.changes.forEach { it.consume() }
+                          } while (e.changes.any { it.pressed })
+                          return@awaitEachGesture
+                      }
+                      val origin = down.position
+                      val start = tab.ordinal
+                      val width = pager.layoutInfo.pageSize.toFloat()
+                      val slop = 12.dp.toPx()
+                      val blocked = registry?.let { r -> r.areas.values.any { it.contains(origin + r.origin) } } ?: false
+                      var owner = PagerMotion.owner(0f, 0f, slop, 0L, blocked || width <= 0f)
+                      var total = 0f
+                      var moved = 0f
+                      var last = origin
+                      var elapsed = 0L
+                      var started = false
+                      var cancelled = false
+                      do {
+                          val event = awaitPointerEvent(PointerEventPass.Initial)
+                          val change = event.changes.firstOrNull { it.id == down.id }
+                          if (change == null) { cancelled = true; break }
+                          val delta = change.position - origin
+                          elapsed = change.uptimeMillis - down.uptimeMillis
+                          if (event.changes.count { it.pressed || it.previousPressed } > 1) {
+                              if (started) cancelled = true
+                              owner = SwipeOwner.CHILD
+                          }
+                          if (owner == SwipeOwner.PENDING) {
+                              owner = PagerMotion.owner(delta.x, delta.y, slop, elapsed)
+                              if (owner == SwipeOwner.PAGE) started = true
+                          }
+                          if (owner == SwipeOwner.PAGE) {
+                              // At most one neighbouring page. Raw deltas are used only during our exclusive drag,
+                              // never during the snap animation or a second pager gesture.
+                              total = PagerMotion.travel(start, Tab.entries.size, delta.x, width, slop)
+                              val want = total - moved
+                              moved += pager.dispatchRawDelta(want)
+                              change.consume()
+                          } else if (started) change.consume()
+                          last = change.position
+                      } while (change.pressed)
+                      if (started) {
+                          val target = if (cancelled) start else PagerMotion.target(start, Tab.entries.size, last.x - origin.x, width, elapsed, 48.dp.toPx())
+                          settle(target)
+                      }
                   }
               }
-              }
           }
-          
+
           @Composable
           fun IndexTrendRefresh(vm: AppVM) {
-              LaunchedEffect(vm.appInForeground) {
-                  if (!vm.appInForeground) return@LaunchedEffect
+              LaunchedEffect(vm.appInForeground, vm.tab, vm.isDetail) {
+                  if (!vm.appInForeground || vm.tab != Tab.MARKETS || vm.isDetail) return@LaunchedEffect
                   while (true) {
                       for (sym in vm.indexSymbols) {
                           try {
@@ -6705,7 +6781,7 @@ jobs:
                   }
               }
           }
-          
+
           @Composable
           fun IndexSparkline(bars: List<Candle>, q: Quote?, modifier: Modifier = Modifier) {
               val ud = LocalUpDown.current
@@ -6731,7 +6807,7 @@ jobs:
                   val last = series.last(); drawCircle(color, 1.8.dp.toPx(), Offset(x(last.first), y(last.second)))
               }
           }
-          
+
           @Composable
           fun SectorScreen(vm: AppVM, selected: String?, select: (String?) -> Unit, close: () -> Unit) {
               val ud = LocalUpDown.current
@@ -6740,9 +6816,9 @@ jobs:
               var refresh by remember(selected) { mutableIntStateOf(0) }
               var more by remember(selected) { mutableIntStateOf(0) }
               val page = selected?.let { vm.sectorPages[it] }
-              BackHandler { if (selected != null) select(null) else close() }
-              LaunchedEffect(vm.appInForeground, selected, refresh, more) {
-                  if (!vm.appInForeground) return@LaunchedEffect
+              BackHandler(enabled = vm.tab == Tab.HOT && !vm.isDetail) { if (selected != null) select(null) else close() }
+              LaunchedEffect(vm.appInForeground, vm.tab, vm.isDetail, selected, refresh, more) {
+                  if (!vm.appInForeground || vm.tab != Tab.HOT || vm.isDetail) return@LaunchedEffect
                   if (selected == null) {
                       while (true) {
                           loading = true; error = null
@@ -6941,7 +7017,7 @@ jobs:
           mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/TechHeatmapScreen.kt')"
           cat > 'app/src/main/java/app/schwabtrader/ui/TechHeatmapScreen.kt' <<'__EOF__'
           package app.schwabtrader.ui
-          
+
           import androidx.activity.compose.BackHandler
           import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
@@ -6966,7 +7042,7 @@ jobs:
           import java.time.ZoneId
           import java.time.format.DateTimeFormatter
           import kotlin.math.abs
-          
+
           @Composable
           fun TechHeatmapScreen(vm: AppVM, selected: String?, select: (String?) -> Unit, close: () -> Unit) {
               val ud = LocalUpDown.current
@@ -6978,9 +7054,9 @@ jobs:
               val snap = vm.techSnapshot
               val theme = TechThemes.themes.firstOrNull { it.id == selected }
               val stats = remember(snap, capWeighted) { TechThemes.themes.associateWith { TechThemes.stats(it, snap?.rows.orEmpty(), capWeighted, snap?.source == "nasdaq") } }
-              BackHandler { if (selected != null) select(null) else close() }
-              LaunchedEffect(vm.appInForeground, refresh) {
-                  if (!vm.appInForeground) return@LaunchedEffect
+              BackHandler(enabled = vm.tab == Tab.HOT && !vm.isDetail) { if (selected != null) select(null) else close() }
+              LaunchedEffect(vm.appInForeground, vm.tab, vm.isDetail, refresh) {
+                  if (!vm.appInForeground || vm.tab != Tab.HOT || vm.isDetail) return@LaunchedEffect
                   while (true) {
                       val cached = vm.techSnapshot
                       if (refresh == 0 && cached != null && System.currentTimeMillis() - cached.at < 90_000L) {
@@ -7177,136 +7253,348 @@ jobs:
               }
           }
           __EOF__
-          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/SchwabWebEntry.kt')"
-          cat > 'app/src/main/java/app/schwabtrader/ui/SchwabWebEntry.kt' <<'__EOF__'
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/SchwabWebPolicy.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/SchwabWebPolicy.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import java.net.URI
+          import java.util.Locale
+
+          /** Main-frame navigation only. Never grant trust based on a substring or URL prefix. */
+          object SchwabWebPolicy {
+              const val TRADE_URL = "https://client.schwab.com/app/trade/tom"
+              const val ACCOUNT_URL = "https://client.schwab.com/clientapps/accounts/summary/?ShowUN=YES"
+              fun allowedHost(url: String): String? = try {
+                  val uri = URI(url)
+                  val host = uri.host?.lowercase(Locale.ROOT)
+                  if (uri.scheme.equals("https", ignoreCase = true) && uri.rawUserInfo == null &&
+                      (uri.port == -1 || uri.port == 443) && host != null &&
+                      (host == "schwab.com" || host.endsWith(".schwab.com"))) host else null
+              } catch (_: Exception) { null }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/ui/SchwabInlineScreen.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/ui/SchwabInlineScreen.kt' <<'__EOF__'
           package app.schwabtrader.ui
-          
-          import android.content.ActivityNotFoundException
+
+          import android.annotation.SuppressLint
           import android.content.ClipData
           import android.content.ClipboardManager
           import android.content.Context
-          import android.content.Intent
-          import android.net.Uri
-          import androidx.activity.compose.rememberLauncherForActivityResult
-          import androidx.activity.result.contract.ActivityResultContracts
-          import androidx.browser.customtabs.CustomTabsClient
-          import androidx.browser.customtabs.CustomTabsIntent
-          import androidx.compose.foundation.layout.Arrangement
-          import androidx.compose.foundation.layout.Column
-          import androidx.compose.foundation.layout.Row
-          import androidx.compose.foundation.layout.fillMaxWidth
-          import androidx.compose.material3.AlertDialog
-          import androidx.compose.material3.OutlinedButton
-          import androidx.compose.material3.Text
-          import androidx.compose.material3.TextButton
-          import androidx.compose.runtime.Composable
-          import androidx.compose.runtime.getValue
-          import androidx.compose.runtime.mutableStateOf
-          import androidx.compose.runtime.remember
-          import androidx.compose.runtime.setValue
+          import android.graphics.Bitmap
+          import android.net.http.SslError
+          import android.webkit.CookieManager
+          import android.webkit.RenderProcessGoneDetail
+          import android.webkit.SslErrorHandler
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceError
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.compose.BackHandler
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.horizontalScroll
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.runtime.saveable.rememberSaveable
+          import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
           import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalDensity
+          import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
-          
-          // Public links published by Schwab. Never attach credentials, tokens, or order data.
-          private const val TRADE_URL = "https://client.schwab.com/app/trade/tom"
-          private const val ACCOUNT_URL = "https://client.schwab.com/clientapps/accounts/summary/?ShowUN=YES"
-          
-          /** An isolated browser handoff, not a second trading engine. No callback is treated as a fill. */
+          import androidx.compose.ui.viewinterop.AndroidView
+          import app.schwabtrader.AppVM
+          import app.schwabtrader.SchwabWebPolicy
+          import app.schwabtrader.fmtPrice
+          import app.schwabtrader.fmtPct
+
+          /** Real official web form is a child of the existing TradeScreen, not another Activity. */
           @Composable
-          fun SchwabWebEntry(symbol: String? = null, assetView: Boolean = false) {
-              val context = LocalContext.current
-              val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { _ ->
-                  // Returning from the browser says nothing about the result of an order.
-              }
-              var open by remember(symbol, assetView) { mutableStateOf(false) }
-              var copied by remember(symbol) { mutableStateOf(false) }
-              var error by remember { mutableStateOf(false) }
-              val uri = Uri.parse(if (assetView) ACCOUNT_URL else TRADE_URL)
-          
-              fun launchWeb(partial: Boolean) {
-                  error = false
-                  try {
-                      val provider = CustomTabsClient.getPackageName(context, null)
-                      if (provider != null) {
-                          val builder = CustomTabsIntent.Builder()
-                              .setShowTitle(true)
-                              .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
-                              .setColorScheme(if (C.light) CustomTabsIntent.COLOR_SCHEME_LIGHT else CustomTabsIntent.COLOR_SCHEME_DARK)
-                          if (partial) {
-                              val height = (context.resources.displayMetrics.heightPixels * 0.60f).toInt().coerceAtLeast(1)
-                              builder.setInitialActivityHeightPx(height)
-                          }
-                          val intent = builder.build().intent.setData(uri).setPackage(provider)
-                          // Activity-result launch supports partial Custom Tabs without binding a session.
-                          launcher.launch(intent)
-                          open = false
-                          return
+          fun SchwabInlineTradeScreen(vm: AppVM) {
+              var chartExpanded by rememberSaveable { mutableStateOf(vm.chartOn) }
+              var snapTicket by rememberSaveable { mutableStateOf(false) }
+              var switchTicket by remember { mutableStateOf(false) }
+              var periods by remember { mutableStateOf(false) }
+              var indicators by remember { mutableStateOf(false) }
+              var picker by remember { mutableStateOf(false) }
+              val q = vm.quote?.takeIf { it.symbol == vm.symbol }
+              val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+              val ud = LocalUpDown.current
+              BoxWithConstraints(Modifier.fillMaxSize().imePadding()) {
+                  val chartHeight = (maxHeight.value * 0.22f).toInt().coerceIn(100, 190)
+                  val showChart = chartExpanded && !keyboard && maxHeight >= 460.dp
+                  Column(Modifier.fillMaxSize()) {
+                      Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                          Text("嘉信交易", fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                          TextButton(onClick = {
+                              chartExpanded = !chartExpanded
+                              if (chartExpanded && !vm.chartOn) vm.showChart(true)
+                          }) { Text(if (chartExpanded) "收合圖表" else "展開圖表", fontSize = 12.sp) }
+                          TextButton(onClick = { vm.inlineSchwabTrade = false }) { Text("本機", fontSize = 12.sp) }
                       }
-                  } catch (_: ActivityNotFoundException) {
-                      // Browser disappeared or cannot open Custom Tabs: use ordinary HTTPS handoff.
-                  } catch (_: SecurityException) {
-                      // Fall back without trying to change browser security settings.
-                  }
-                  try {
-                      launcher.launch(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
-                      open = false
-                  } catch (_: ActivityNotFoundException) {
-                      error = true
-                  } catch (_: SecurityException) {
-                      error = true
-                  }
-              }
-          
-              OutlinedButton(onClick = { copied = false; error = false; open = true }) {
-                  Text(if (assetView) "嘉信資產 ↗" else "嘉信下單 ↗", fontSize = 12.sp)
-              }
-              if (open) AlertDialog(
-                  onDismissRequest = { open = false },
-                  title = { Text(if (assetView) "嘉信官方資產" else "嘉信真實交易") },
-                  text = {
-                      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                          if (!assetView && !symbol.isNullOrBlank()) {
-                              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                  Text(symbol, fontSize = 18.sp)
-                                  TextButton(onClick = {
-                                      val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                      if (clipboard != null) {
-                                          clipboard.setPrimaryClip(ClipData.newPlainText("股票代號", symbol))
-                                          copied = true
-                                      }
-                                  }) { Text(if (copied) "已複製" else "複製代號") }
-                              }
-                          }
-                          Text("client.schwab.com", color = C.sub, fontSize = 12.sp)
-                          if (!assetView) Text("在嘉信確認帳戶、股數與價格後送單；不會更新本機持倉。", fontSize = 13.sp)
-                          else Text("官方帳戶資料與本機資產分開。", fontSize = 13.sp)
-                          if (error) Text("無法開啟瀏覽器", color = C.red, fontSize = 13.sp)
-                          OutlinedButton(onClick = { launchWeb(false) }, modifier = Modifier.fillMaxWidth()) { Text("全屏開啟") }
+                      if (!keyboard) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                          TextButton(onClick = { picker = true }) { Text("圖表 ${vm.symbol} ▾", fontWeight = FontWeight.Bold) }
+                          Spacer(Modifier.weight(1f))
+                          Text(q?.last?.takeIf { it > 0 }?.let { fmtPrice(it) } ?: "--", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                          Spacer(Modifier.width(6.dp))
+                          if (q != null) Text(fmtPct(q.changePct), color = pnlColor(q.change, ud), fontSize = 12.sp)
                       }
-                  },
-                  confirmButton = { TextButton(onClick = { launchWeb(true) }) { Text("半屏開啟") } },
-                  dismissButton = { TextButton(onClick = { open = false }) { Text("取消") } },
+                      if (showChart) {
+                          ChartToolbar(vm, { periods = true }, { indicators = true }, { chartExpanded = false }, full = true)
+                          ChartBody(vm, Modifier.fillMaxWidth().height(chartHeight.dp))
+                      }
+                      HorizontalDivider(color = C.border)
+                      Row(Modifier.fillMaxWidth().blockRootSwipe().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                          Pill("完整交易單", !snapTicket) { if (snapTicket) switchTicket = true }
+                          Pill("SnapTicket", snapTicket) { if (!snapTicket) switchTicket = true }
+                          Spacer(Modifier.weight(1f))
+                      }
+                      key(snapTicket) { SchwabInlinePane(
+                          startUrl = if (snapTicket) SchwabWebPolicy.ACCOUNT_URL else SchwabWebPolicy.TRADE_URL,
+                          foreground = vm.appInForeground,
+                          symbol = vm.symbol,
+                          modifier = Modifier.weight(1f).fillMaxWidth(),
+                          onClose = { vm.inlineSchwabTrade = false },
+                      ) }
+                  }
+              }
+              if (switchTicket) AlertDialog(
+                  onDismissRequest = { switchTicket = false },
+                  title = { Text("切換交易頁") },
+                  text = { Text("未送出的網頁表單可能清除；請先核對委託狀態。") },
+                  confirmButton = { TextButton(onClick = { snapTicket = !snapTicket; switchTicket = false }) { Text("切換") } },
+                  dismissButton = { TextButton(onClick = { switchTicket = false }) { Text("取消") } },
               )
+              if (picker) SymbolDialog("切換圖表代號", vm.watchlist.toList(), onDismiss = { picker = false }, search = { vm.search(it) }) { vm.changeSymbol(it); picker = false }
+              if (periods) PeriodDialog(vm) { periods = false }
+              if (indicators) IndicatorDialog(vm) { indicators = false }
+          }
+
+          @Composable
+          fun SchwabInlineAssetsScreen(vm: AppVM, onClose: () -> Unit) {
+              Column(Modifier.fillMaxSize().imePadding()) {
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text("嘉信資產", fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      TextButton(onClick = onClose) { Text("返回本機") }
+                  }
+                  SchwabInlinePane(SchwabWebPolicy.ACCOUNT_URL, vm.appInForeground, null, Modifier.weight(1f).fillMaxWidth(), onClose)
+              }
+          }
+
+          /** No injected scripts, credential capture, JavaScript bridge, automated order fill, or simulated fill callbacks. */
+          @SuppressLint("SetJavaScriptEnabled")
+          @Composable
+          private fun SchwabInlinePane(startUrl: String, foreground: Boolean, symbol: String?, modifier: Modifier, onClose: () -> Unit) {
+              val context = LocalContext.current
+              var web by remember { mutableStateOf<WebView?>(null) }
+              var host by remember(startUrl) { mutableStateOf(SchwabWebPolicy.allowedHost(startUrl).orEmpty()) }
+              var loading by remember { mutableStateOf(true) }
+              var error by remember { mutableStateOf<String?>(null) }
+              var rendererLost by remember { mutableStateOf(false) }
+              var canBack by remember { mutableStateOf(false) }
+              BackHandler { onClose() }
+              Column(modifier) {
+                  Row(Modifier.fillMaxWidth().blockRootSwipe().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                      TextButton(onClick = { web?.goBack() }, enabled = canBack && !rendererLost) { Text("‹", fontSize = 18.sp) }
+                      Text(host.ifEmpty { "嘉信" }, color = C.sub, fontSize = 11.sp)
+                          if (!symbol.isNullOrBlank()) TextButton(onClick = {
+                          (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("股票代號", symbol))
+                      }) { Text("複製 $symbol", fontSize = 12.sp) }
+                      TextButton(onClick = {
+                          if (rendererLost) { error = null; loading = true; canBack = false; rendererLost = false }
+                          else web?.loadUrl(startUrl) // Explicit safe GET, never reload/replay an order POST.
+                      }) { Text("首頁", fontSize = 12.sp) }
+                  }
+                  if (loading && !rendererLost) LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp))
+                  error?.let { Text(it, color = C.red, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) }
+                  if (!rendererLost) AndroidView(
+                      modifier = Modifier.weight(1f).fillMaxWidth().blockRootSwipe(),
+                      factory = { c ->
+                          WebView.setWebContentsDebuggingEnabled(false)
+                          WebView(c).apply {
+                              settings.javaScriptEnabled = true // Required by official website; app never calls evaluateJavascript.
+                              settings.domStorageEnabled = true
+                              settings.useWideViewPort = true
+                              settings.loadWithOverviewMode = false
+                              settings.allowFileAccess = false
+                              settings.allowContentAccess = false
+                              settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                              settings.safeBrowsingEnabled = true
+                              settings.javaScriptCanOpenWindowsAutomatically = false
+                              settings.setSupportMultipleWindows(false)
+                              settings.setGeolocationEnabled(false)
+                              settings.saveFormData = false
+                              CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                              webChromeClient = WebChromeClient()
+                              setDownloadListener { _, _, _, _, _ -> error = "此頁不支援下載" }
+                              webViewClient = object : WebViewClient() {
+                                  private fun block(url: String): Boolean {
+                                      if (SchwabWebPolicy.allowedHost(url) != null) return false
+                                      error = "已阻擋非嘉信連線；請使用官方網站完成驗證"
+                                      loading = false
+                                      return true
+                                  }
+                                  override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                                      if (request.isForMainFrame) block(request.url.toString()) else false
+                                  @Deprecated("Legacy WebView callback")
+                                  override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = block(url)
+                                  override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                                      if (block(url)) { view.stopLoading(); view.visibility = android.view.View.INVISIBLE; return }
+                                      view.visibility = android.view.View.VISIBLE
+                                      host = SchwabWebPolicy.allowedHost(url).orEmpty()
+                                      loading = true
+                                      error = null
+                                  }
+                                  override fun onPageFinished(view: WebView, url: String) {
+                                      if (SchwabWebPolicy.allowedHost(url) == null) return
+                                      loading = false
+                                      canBack = view.canGoBack()
+                                  }
+                                  override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, sslError: SslError) {
+                                      handler.cancel()
+                                      loading = false
+                                      error = "TLS 憑證驗證失敗"
+                                      view.stopLoading()
+                                      view.visibility = android.view.View.INVISIBLE
+                                  }
+                                  override fun onReceivedError(view: WebView, request: WebResourceRequest, failure: WebResourceError) {
+                                      if (request.isForMainFrame) {
+                                          loading = false
+                                          error = "網頁載入失敗 · ${failure.errorCode}"
+                                      }
+                                  }
+                                  override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                                      if (request.isForMainFrame) {
+                                          loading = false
+                                          error = "嘉信回應 HTTP ${response.statusCode}"
+                                      }
+                                  }
+                                  override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                                      rendererLost = true
+                                      loading = false
+                                      canBack = false
+                                      error = "網頁程序中斷 · 請先核對委託狀態"
+                                      return true // Compose removes the failed view; onRelease destroys it.
+                                  }
+                              }
+                              web = this
+                              loadUrl(startUrl)
+                          }
+                      },
+                      update = { if (foreground) it.onResume() else it.onPause() },
+                      onRelease = { view ->
+                          web = null
+                          // Do not save or restore a pending trade ticket or automatically replay a page.
+                          view.stopLoading()
+                          view.destroy()
+                      },
+                  ) else Spacer(Modifier.weight(1f))
+              }
           }
           __EOF__
-          grep -F 'https://client.schwab.com/app/trade/tom' app/src/main/java/app/schwabtrader/ui/SchwabWebEntry.kt
-          grep -F 'setInitialActivityHeightPx(height)' app/src/main/java/app/schwabtrader/ui/SchwabWebEntry.kt
-          grep -F 'SchwabWebEntry(symbol = vm.symbol)' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
-          grep -F 'SchwabWebEntry(symbol = vm.symbol)' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
-          grep -F 'SchwabWebEntry(assetView = true)' app/src/main/java/app/schwabtrader/ui/AssetsScreen.kt
+          mkdir -p "$(dirname 'app/src/test/java/app/schwabtrader/SchwabWebPolicyTest.kt')"
+          cat > 'app/src/test/java/app/schwabtrader/SchwabWebPolicyTest.kt' <<'__EOF__'
+          package app.schwabtrader
+
+          import org.junit.Assert.*
+          import org.junit.Test
+
+          class SchwabWebPolicyTest {
+              @Test fun officialOnly() {
+                  assertEquals("client.schwab.com", SchwabWebPolicy.allowedHost(SchwabWebPolicy.TRADE_URL))
+                  assertEquals("client.schwab.com", SchwabWebPolicy.allowedHost(SchwabWebPolicy.ACCOUNT_URL))
+                  assertEquals("www.schwab.com", SchwabWebPolicy.allowedHost("https://WWW.SCHWAB.COM:443/login"))
+                  listOf("http://client.schwab.com", "https://client.schwab.com.evil.test/", "https://evil.test/?schwab.com", "https://client.schwab.com@evil.test/", "https://evil.test@client.schwab.com/", "https://client.schwab.com:8080/", "javascript:alert(1)", "file:///tmp/foo", "intent://client.schwab.com/", "https://schwab.com%2eevil.test/").forEach {
+                      assertNull(it, SchwabWebPolicy.allowedHost(it))
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/app/schwabtrader/PagerMotion.kt')"
+          cat > 'app/src/main/java/app/schwabtrader/PagerMotion.kt' <<'__EOF__'
+          package app.schwabtrader
+          
+          import kotlin.math.abs
+          import kotlin.math.sign
+          
+          enum class SwipeOwner { PENDING, CHILD, PAGE }
+          
+          object PagerMotion {
+              fun owner(dx: Float, dy: Float, slop: Float, elapsed: Long, protectedArea: Boolean = false): SwipeOwner = when {
+                  protectedArea -> SwipeOwner.CHILD
+                  elapsed > 350L -> SwipeOwner.CHILD
+                  abs(dy) > slop && abs(dy) >= abs(dx) / 1.5f -> SwipeOwner.CHILD
+                  abs(dx) > slop && abs(dx) > abs(dy) * 1.5f -> SwipeOwner.PAGE
+                  else -> SwipeOwner.PENDING
+              }
+              fun travel(index: Int, count: Int, dx: Float, width: Float, slop: Float): Float {
+                  if (width <= 0f || count <= 0) return 0f
+                  val adjusted = -sign(dx) * (abs(dx) - slop).coerceAtLeast(0f)
+                  return adjusted.coerceIn(if (index > 0) -width else 0f, if (index < count - 1) width else 0f)
+              }
+              fun target(index: Int, count: Int, dx: Float, width: Float, elapsed: Long, minimum: Float): Int {
+                  if (width <= 0f || count <= 0) return index
+                  val fast = elapsed in 1L..240L && abs(dx) >= minimum
+                  val far = abs(dx) >= width * 0.28f
+                  if (!fast && !far) return index
+                  return (index + if (dx < 0f) 1 else -1).coerceIn(0, count - 1)
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/test/java/app/schwabtrader/PagerMotionTest.kt')"
+          cat > 'app/src/test/java/app/schwabtrader/PagerMotionTest.kt' <<'__EOF__'
+          package app.schwabtrader
+          
+          import org.junit.Assert.*
+          import org.junit.Test
+          
+          class PagerMotionTest {
+              @Test fun directionAndOwnership() {
+                  assertEquals(SwipeOwner.PENDING, PagerMotion.owner(4f, 2f, 12f, 10))
+                  assertEquals(SwipeOwner.CHILD, PagerMotion.owner(-200f, 0f, 12f, 100, true))
+                  assertEquals(SwipeOwner.CHILD, PagerMotion.owner(200f, 0f, 12f, 100, true))
+                  assertEquals(SwipeOwner.PAGE, PagerMotion.owner(-30f, 4f, 12f, 80))
+                  assertEquals(SwipeOwner.PAGE, PagerMotion.owner(30f, 4f, 12f, 80))
+                  assertEquals(SwipeOwner.CHILD, PagerMotion.owner(15f, 30f, 12f, 80))
+                  assertEquals(SwipeOwner.CHILD, PagerMotion.owner(40f, 40f, 12f, 80))
+                  assertEquals(SwipeOwner.CHILD, PagerMotion.owner(50f, 1f, 12f, 400))
+              }
+              @Test fun travelAndSnap() {
+                  assertEquals(88f, PagerMotion.travel(1, 4, -100f, 300f, 12f), 0.01f)
+                  assertEquals(-88f, PagerMotion.travel(1, 4, 100f, 300f, 12f), 0.01f)
+                  assertEquals(0f, PagerMotion.travel(0, 4, 100f, 300f, 12f), 0.01f)
+                  assertEquals(0f, PagerMotion.travel(3, 4, -100f, 300f, 12f), 0.01f)
+                  assertEquals(300f, PagerMotion.travel(1, 4, -800f, 300f, 12f), 0.01f)
+                  assertEquals(2, PagerMotion.target(1, 4, -90f, 300f, 600, 48f))
+                  assertEquals(0, PagerMotion.target(1, 4, 90f, 300f, 600, 48f))
+                  assertEquals(1, PagerMotion.target(1, 4, -35f, 300f, 600, 48f))
+                  assertEquals(2, PagerMotion.target(1, 4, -55f, 300f, 120, 48f))
+                  assertEquals(3, PagerMotion.target(3, 4, -300f, 300f, 120, 48f))
+              }
+          }
+          __EOF__
+          grep -F 'HorizontalPager(' app/src/main/java/app/schwabtrader/MainActivity.kt
+          grep -F 'modifier.blockRootSwipe()' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
+          grep -F 'https://client.schwab.com/app/trade/tom' app/src/main/java/app/schwabtrader/SchwabWebPolicy.kt
+          grep -F 'SchwabInlineTradeScreen(vm)' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
+          grep -F 'SchwabInlineAssetsScreen(vm)' app/src/main/java/app/schwabtrader/ui/AssetsScreen.kt
+          grep -F 'handler.cancel()' app/src/main/java/app/schwabtrader/ui/SchwabInlineScreen.kt
+          if grep -E 'CustomTabsIntent|setInitialActivityHeightPx|addJavascriptInterface\(' app/src/main/java/app/schwabtrader/ui/SchwabInlineScreen.kt; then exit 1; fi
           grep -F 'var appInForeground by mutableStateOf(false)' app/src/main/java/app/schwabtrader/AppVM.kt
           if grep -En 'var[[:space:]]+foreground[[:space:]]+(by|=|:)' app/src/main/java/app/schwabtrader/AppVM.kt; then exit 1; fi
           grep -F 'fun TechHeatmapScreen' app/src/main/java/app/schwabtrader/ui/TechHeatmapScreen.kt
           grep -F 'suspend fun companyProfile' app/src/main/java/app/schwabtrader/YahooApi.kt
           grep -F 'fun OverviewGrid' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
           grep -F 'fun FundamentalsGrid' app/src/main/java/app/schwabtrader/ui/StockDetailScreen.kt
-          grep -F 'versionName = "9.6.0"' app/build.gradle.kts
-          grep -F 'versionCode = 23' app/build.gradle.kts
+          grep -F 'versionName = "9.8.0"' app/build.gradle.kts
+          grep -F 'versionCode = 25' app/build.gradle.kts
           grep -F 'HOT("熱門")' app/src/main/java/app/schwabtrader/Models.kt
           grep -F 'H4("4H", true)' app/src/main/java/app/schwabtrader/Models.kt
-          grep -F 'V9.6.0 · Build 23' app/src/main/java/app/schwabtrader/MainActivity.kt
+          grep -F 'V9.8.0 · Build 25' app/src/main/java/app/schwabtrader/MainActivity.kt
           grep -F 'fun unlockAdvanced' app/src/main/java/app/schwabtrader/AppVM.kt
           grep -F 'ModalBottomSheet' app/src/main/java/app/schwabtrader/ui/TradeScreen.kt
           grep -F 'private fun AdvancedSettingsScreen' app/src/main/java/app/schwabtrader/ui/SettingsScreen.kt
@@ -7360,19 +7648,19 @@ jobs:
           test -x "$tools/aapt2"
           "$tools/aapt2" dump badging "$apk" > apk-badging.txt
           head -n 5 apk-badging.txt
-          grep -F "package: name='app.schwabtrader' versionCode='23' versionName='9.6.0'" apk-badging.txt
-          grep -F "application-label:'Schwab Trader 9.6.0'" apk-badging.txt
+          grep -F "package: name='app.schwabtrader' versionCode='25' versionName='9.8.0'" apk-badging.txt
+          grep -F "application-label:'Schwab Trader 9.8.0'" apk-badging.txt
           "$tools/apksigner" verify --print-certs "$apk" > apk-signature.txt
           mkdir -p verified-release
-          name="SchwabTrader-v9.6.0-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
+          name="SchwabTrader-v9.8.0-${GITHUB_SHA:0:12}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}.apk"
           cp "$apk" "verified-release/$name"
           cp apk-badging.txt apk-signature.txt verified-release/
           (
             cd verified-release
             sha256sum "$name" > SHA256SUMS.txt
             {
-              echo "versionName=9.6.0"
-              echo "versionCode=23"
+              echo "versionName=9.8.0"
+              echo "versionCode=25"
               echo "applicationId=app.schwabtrader"
               echo "ref=$GITHUB_REF"
               echo "commit=$GITHUB_SHA"
@@ -7382,7 +7670,7 @@ jobs:
             } > BUILD-INFO.txt
           )
           {
-            echo '## Verified SchwabTrader V9.6.0'
+            echo '## Verified SchwabTrader V9.8.0'
             echo "- APK: $name"
             echo "- Branch/ref: $GITHUB_REF"
             echo "- Commit: $GITHUB_SHA"
@@ -7393,7 +7681,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: SchwabTrader-v9.6.0-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          name: SchwabTrader-v9.8.0-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: verified-release/
           if-no-files-found: error
           compression-level: 0
